@@ -49,8 +49,64 @@ import {
   ArrowRight,
   Info,
   MoreVertical,
-  RefreshCw
+  RefreshCw,
+  Calculator,
+  Scale,
+  AlertTriangle
 } from 'lucide-react';
+
+// Helper konversi bobot poin desimal (mendukung koma '2,5' maupun titik '2.5')
+const parsePointValue = (val, fallback = 0) => {
+  if (val === '' || val === null || val === undefined) return fallback;
+  const normalized = String(val).trim().replace(',', '.');
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.round(num * 100) / 100;
+};
+
+// Sanitasi input saat mengetik agar huruf selain angka, titik, & koma ditolak tanpa menghapus koma/titik di tengah ketikan
+const sanitizePointTyping = (raw) => {
+  const cleaned = String(raw ?? '').replace(/[^0-9.,]/g, '');
+  const parts = cleaned.split(/[.,]/);
+  if (parts.length <= 1) return cleaned;
+  const sep = cleaned.includes(',') ? ',' : '.';
+  return `${parts[0]}${sep}${parts.slice(1).join('').slice(0, 2)}`;
+};
+
+// Bagi rata poin agar total seluruh soal tepat 100.00 (mendukung soal yang tidak habis dibagi, misal 30 soal)
+const distributeEqualPoints100 = (list) => {
+  const count = list.length;
+  if (count === 0) return list;
+  const targetCents = 10000;
+  const baseCents = Math.floor(targetCents / count);
+  const rem = targetCents % count;
+  return list.map((q, idx) => {
+    const qCents = baseCents + (idx >= count - rem ? 1 : 0);
+    return { ...q, points: qCents / 100 };
+  });
+};
+
+// Skalakan bobot soal saat ini secara proporsional agar total menjadi tepat 100.00
+const scaleProportionalPoints100 = (list) => {
+  const count = list.length;
+  if (count === 0) return list;
+  const weights = list.map((q) => Math.max(0, parsePointValue(q.points, 0)));
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+  if (totalWeight <= 0) {
+    return distributeEqualPoints100(list);
+  }
+  const targetCents = 10000;
+  const exactCents = weights.map((w) => (w * targetCents) / totalWeight);
+  const floorCents = exactCents.map((ec) => Math.floor(ec));
+  const diff = targetCents - floorCents.reduce((a, b) => a + b, 0);
+  const remainders = exactCents
+    .map((ec, i) => ({ i, frac: ec - floorCents[i] }))
+    .sort((a, b) => b.frac - a.frac);
+  for (let k = 0; k < diff && k < remainders.length; k += 1) {
+    floorCents[remainders[k].i] += 1;
+  }
+  return list.map((q, idx) => ({ ...q, points: floorCents[idx] / 100 }));
+};
 
 export default function ExamPackageList() {
   const { examPackages, addExamPackage, fetchPackages } = useExamStore();
@@ -86,8 +142,12 @@ export default function ExamPackageList() {
   const [importTitle, setImportTitle] = useState('');
   const [importSubject, setImportSubject] = useState('');
   const [importTargetPkgId, setImportTargetPkgId] = useState('');
+  const [importRebalanceMode, setImportRebalanceMode] = useState('');
   const [isImporting, setIsImporting] = useState(false);
   const [importMessage, setImportMessage] = useState('');
+
+  // Konfirmasi Opsi B jika total poin paket != 100 saat simpan
+  const [isPointsConfirmOpen, setIsPointsConfirmOpen] = useState(false);
 
   // Formula Toolbar Active Target: { qIdx, optIdx, field: 'questionText' | 'optionText' }
   const [activeFormulaTarget, setActiveFormulaTarget] = useState(null);
@@ -162,9 +222,10 @@ export default function ExamPackageList() {
     },
   ]);
 
-  // Akumulasi Poin Real-time
+  // Akumulasi Poin Real-time (presisi 2 desimal)
   const totalPoints = useMemo(() => {
-    return questions.reduce((sum, q) => sum + (Number(q.points) || 0), 0);
+    const raw = questions.reduce((sum, q) => sum + parsePointValue(q.points, 0), 0);
+    return Math.round(raw * 100) / 100;
   }, [questions]);
 
   // Format URL Embed External
@@ -368,8 +429,23 @@ export default function ExamPackageList() {
 
   const handlePointsChange = (index, points) => {
     const updated = [...questions];
-    updated[index].points = Number(points) || 0;
+    updated[index].points = sanitizePointTyping(points);
     setQuestions(updated);
+  };
+
+  const handlePointsBlur = (index) => {
+    const updated = [...questions];
+    const parsed = Math.min(100, parsePointValue(updated[index].points, 0));
+    updated[index].points = parsed;
+    setQuestions(updated);
+  };
+
+  const handleDistributePoints100 = () => {
+    setQuestions((prev) => distributeEqualPoints100(prev));
+  };
+
+  const handleScalePoints100 = () => {
+    setQuestions((prev) => scaleProportionalPoints100(prev));
   };
 
   // Upload Gambar Soal (Pratinjau Instan Blob + Unggah Server)
@@ -578,7 +654,7 @@ export default function ExamPackageList() {
             questionType: qType,
             questionText: q.text || q.questionText || '',
             imageUrl: q.image_url || q.imageUrl || '',
-            points: Number(q.points) || 20,
+            points: q.points !== undefined && q.points !== null ? Number(q.points) : 20,
             options: opts,
             correctOption,
             correctOptions: correctOptions.length > 0 ? correctOptions : ['A'],
@@ -616,6 +692,8 @@ export default function ExamPackageList() {
 
   const handleOpenImportModal = (targetPkgId = null) => {
     setImportTargetPkgId(targetPkgId || '');
+    // Default saat +Import ke paket yang sudah ada: hitung ulang seluruh poin soal paket menjadi Total = 100
+    setImportRebalanceMode(targetPkgId ? 'equal' : '');
     setImportFile(null);
     setImportFormat('EXCEL');
     setImportTitle('');
@@ -637,9 +715,9 @@ export default function ExamPackageList() {
     try {
       let res;
       if (importFormat === 'DOCX') {
-        res = await importDocxQuestionsApi(importFile, importTargetPkgId || null, importTitle, importSubject);
+        res = await importDocxQuestionsApi(importFile, importTargetPkgId || null, importTitle, importSubject, importRebalanceMode);
       } else {
-        res = await importExcelQuestionsApi(importFile, importTargetPkgId || null, importTitle, importSubject);
+        res = await importExcelQuestionsApi(importFile, importTargetPkgId || null, importTitle, importSubject, importRebalanceMode);
       }
 
       alert(res.message || 'Import soal massal berhasil diproses!');
@@ -689,19 +767,13 @@ export default function ExamPackageList() {
     }
   };
 
-  const handleSavePackage = async (e) => {
-    e.preventDefault();
-
-    if (!title.trim() || !subjectName.trim()) {
-      alert('Mohon isi Judul Paket dan Nama Mata Pelajaran.');
-      return;
-    }
+  const commitSavePackage = async (questionsSource = questions) => {
+    const normalizedQuestions = questionsSource.map((q) => ({
+      ...q,
+      points: parsePointValue(q.points, 0),
+    }));
 
     if (examType === 'EXTERNAL_LINK') {
-      if (!rawExternalUrl.trim()) {
-        alert('Mohon masukkan tautan soal Google Form atau Microsoft Teams.');
-        return;
-      }
       try {
         if (isEditing) {
           await updatePackageApi(editingPackageId, {
@@ -732,23 +804,7 @@ export default function ExamPackageList() {
         questions: [],
       });
     } else {
-      const hasEmptyQuestion = questions.some((q) => !q.questionText?.trim() && !q.imageUrl);
-      if (hasEmptyQuestion) {
-        alert('Mohon lengkapi teks pertanyaan atau lampirkan gambar pada setiap butir soal.');
-        return;
-      }
-
-      const hasInvalidOption = questions.some(
-        (q) =>
-          (q.questionType === 'MULTIPLE_CHOICE' || q.questionType === 'MULTIPLE_CHOICE_COMPLEX') &&
-          (q.options || []).some((opt) => !opt.text?.trim() && !opt.imageUrl)
-      );
-      if (hasInvalidOption) {
-        alert('Setiap opsi pilihan ganda wajib memiliki teks atau lampiran gambar.');
-        return;
-      }
-
-      const questionsPayload = questions.map((q, idx) => {
+      const questionsPayload = normalizedQuestions.map((q, idx) => {
         const extraData = {};
         let options = [];
 
@@ -795,7 +851,7 @@ export default function ExamPackageList() {
           text: q.questionText,
           image_url: q.imageUrl || null,
           imageUrl: q.imageUrl || null,
-          points: Number(q.points) || 20,
+          points: parsePointValue(q.points, 0),
           order_number: idx + 1,
           order: idx + 1,
           options,
@@ -830,10 +886,11 @@ export default function ExamPackageList() {
         subjectName,
         examType: 'NATIVE_QUESTIONS',
         targetClassroom,
-        questions,
+        questions: normalizedQuestions,
       });
     }
 
+    setIsPointsConfirmOpen(false);
     setTitle('');
     setSubjectName('');
     setRawExternalUrl('');
@@ -842,6 +899,48 @@ export default function ExamPackageList() {
     setIsAddModalOpen(false);
     await fetchPackages?.();
     alert(`Paket Ujian Berhasil ${isEditing ? 'Diperbarui' : 'Dibuat'} dan Disimpan ke Sistem!`);
+  };
+
+  const handleSavePackage = async (e) => {
+    e.preventDefault();
+
+    if (!title.trim() || !subjectName.trim()) {
+      alert('Mohon isi Judul Paket dan Nama Mata Pelajaran.');
+      return;
+    }
+
+    if (examType === 'EXTERNAL_LINK') {
+      if (!rawExternalUrl.trim()) {
+        alert('Mohon masukkan tautan soal Google Form atau Microsoft Teams.');
+        return;
+      }
+      await commitSavePackage(questions);
+      return;
+    }
+
+    const hasEmptyQuestion = questions.some((q) => !q.questionText?.trim() && !q.imageUrl);
+    if (hasEmptyQuestion) {
+      alert('Mohon lengkapi teks pertanyaan atau lampirkan gambar pada setiap butir soal.');
+      return;
+    }
+
+    const hasInvalidOption = questions.some(
+      (q) =>
+        (q.questionType === 'MULTIPLE_CHOICE' || q.questionType === 'MULTIPLE_CHOICE_COMPLEX') &&
+        (q.options || []).some((opt) => !opt.text?.trim() && !opt.imageUrl)
+    );
+    if (hasInvalidOption) {
+      alert('Setiap opsi pilihan ganda wajib memiliki teks atau lampiran gambar.');
+      return;
+    }
+
+    // Opsi B: Peringatan & konfirmasi jika total poin belum tepat 100
+    if (Math.abs(totalPoints - 100) >= 0.01) {
+      setIsPointsConfirmOpen(true);
+      return;
+    }
+
+    await commitSavePackage(questions);
   };
 
   const handleOpenPreview = (url) => {
@@ -1287,7 +1386,11 @@ export default function ExamPackageList() {
             </label>
             <select
               value={importTargetPkgId}
-              onChange={(e) => setImportTargetPkgId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setImportTargetPkgId(nextId);
+                setImportRebalanceMode(nextId ? 'equal' : '');
+              }}
               className="w-full px-3 py-2 border border-zinc-200 rounded-lg text-xs bg-white focus:outline-none focus:border-zinc-400 font-medium"
             >
               <option value="">+ Buat Paket Ujian Baru dari Berkas Ini</option>
@@ -1298,6 +1401,32 @@ export default function ExamPackageList() {
                     Tambahkan ke: {p.title} ({p.subjectName || p.subject_name})
                   </option>
                 ))}
+            </select>
+          </div>
+
+          {/* Pengaturan Hitung Ulang Bobot Poin */}
+          <div>
+            <label className="block text-xs font-semibold text-zinc-700 mb-1">
+              Perhitungan Bobot Poin Otomatis:
+            </label>
+            <select
+              value={importRebalanceMode}
+              onChange={(e) => setImportRebalanceMode(e.target.value)}
+              className="w-full px-3 py-2 border border-zinc-200 rounded-lg text-xs bg-white focus:outline-none focus:border-zinc-400 font-medium"
+            >
+              {importTargetPkgId ? (
+                <>
+                  <option value="equal">Hitung Ulang Bagi Rata Semua Soal Paket agar Total = 100 Poin (Disarankan)</option>
+                  <option value="proportional">Skalakan Proporsional Semua Soal Paket agar Total = 100 Poin</option>
+                  <option value="none">Biarkan Poin Sesuai File (Tanpa Hitung Ulang)</option>
+                </>
+              ) : (
+                <>
+                  <option value="">Ikuti Bobot Poin dari File (Dukung Koma 2,5 / Titik 2.5 / AUTO)</option>
+                  <option value="equal">Otomatis Bagi Rata Semua Soal agar Total = 100 Poin</option>
+                  <option value="proportional">Otomatis Skalakan Bobot File agar Total = 100 Poin</option>
+                </>
+              )}
             </select>
           </div>
 
@@ -1345,15 +1474,20 @@ export default function ExamPackageList() {
           </div>
 
           {importFormat === 'EXCEL' && (
-            <div className="flex items-center justify-between p-3 rounded-lg bg-zinc-50 border border-zinc-200/80 text-xs">
-              <span className="text-zinc-600 font-medium">Belum memiliki format template Excel?</span>
-              <button
-                type="button"
-                onClick={handleDownloadExcelTemplate}
-                className="text-emerald-700 hover:text-emerald-800 font-semibold underline flex items-center gap-1"
-              >
-                <Download className="w-3.5 h-3.5" /> Unduh Template
-              </button>
+            <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-200/80 text-xs space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-600 font-medium">Belum memiliki format template Excel?</span>
+                <button
+                  type="button"
+                  onClick={handleDownloadExcelTemplate}
+                  className="text-emerald-700 hover:text-emerald-800 font-semibold underline flex items-center gap-1 shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" /> Unduh Template
+                </button>
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                Kolom <b>Bobot Poin</b> mendukung desimal titik/koma (contoh: <code>2.5</code> atau <code>2,5</code>) maupun tulis <code>AUTO</code>/kosong untuk pembagian otomatis Total = 100.
+              </div>
             </div>
           )}
 
@@ -1552,23 +1686,43 @@ export default function ExamPackageList() {
               {/* Header Bar Pertanyaan & Toolbar Tambah Soal Responsif */}
               <div className="bg-white rounded-xl p-4 border border-zinc-200/90 shadow-2xs space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-semibold text-zinc-900 uppercase tracking-wider">
                       Daftar Butir Soal ({questions.length} Butir)
                     </span>
                     <div
                       className={`px-2.5 py-0.5 rounded text-xs font-mono font-semibold border flex items-center gap-1.5 ${
-                        totalPoints === 100
+                        Math.abs(totalPoints - 100) < 0.01
                           ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                          : 'bg-zinc-100 text-zinc-800 border-zinc-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-300'
                       }`}
                     >
                       <Sparkles className="w-3.5 h-3.5" />
                       <span>Total: {totalPoints} Poin</span>
-                      {totalPoints === 100 && (
+                      {Math.abs(totalPoints - 100) < 0.01 ? (
                         <span className="text-[10px] text-emerald-600 font-semibold ml-0.5">✓ 100 Standar</span>
+                      ) : (
+                        <span className="text-[10px] text-amber-700 font-semibold ml-0.5">(Target: 100)</span>
                       )}
                     </div>
+                    <button
+                      type="button"
+                      onClick={handleDistributePoints100}
+                      className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition flex items-center gap-1 shadow-2xs active:scale-[0.98] cursor-pointer"
+                      title="Hitung dan bagi rata otomatis bobot seluruh soal agar total tepat 100 poin"
+                    >
+                      <Calculator className="w-3 h-3" />
+                      <span>Bagi Rata = 100</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleScalePoints100}
+                      className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 transition flex items-center gap-1 active:scale-[0.98] cursor-pointer"
+                      title="Skalakan bobot poin tiap soal secara proporsional agar total menjadi tepat 100 poin"
+                    >
+                      <Scale className="w-3 h-3" />
+                      <span>Skalakan = 100</span>
+                    </button>
                   </div>
 
                   {/* Dropdown Tambah Soal Cepat */}
@@ -1734,16 +1888,18 @@ export default function ExamPackageList() {
                             <span>Rumus KaTeX</span>
                           </button>
 
-                          {/* Input Poin */}
+                          {/* Input Poin Desimal (Mendukung Titik & Koma) */}
                           <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-zinc-50 border border-zinc-200 text-xs">
                             <span className="text-zinc-500 font-medium">Poin:</span>
                             <input
-                              type="number"
-                              min="0"
-                              max="100"
+                              type="text"
+                              inputMode="decimal"
                               value={q.points}
                               onChange={(e) => handlePointsChange(idx, e.target.value)}
-                              className="w-12 px-1 py-0.5 border border-zinc-300 rounded text-center font-mono font-semibold text-zinc-900 focus:outline-none focus:border-zinc-400 bg-white"
+                              onBlur={() => handlePointsBlur(idx)}
+                              placeholder="2.5"
+                              title="Masukkan bobot poin (mendukung desimal koma atau titik, misal 2,5 atau 2.5)"
+                              className="w-16 px-1.5 py-0.5 border border-zinc-300 rounded text-center font-mono font-semibold text-zinc-900 focus:outline-none focus:border-zinc-500 bg-white"
                             />
                           </div>
 
@@ -2242,9 +2398,9 @@ export default function ExamPackageList() {
               {examType === 'NATIVE_QUESTIONS' && (
                 <span
                   className={`font-mono font-semibold px-2 py-0.5 rounded border ${
-                    totalPoints === 100
+                    Math.abs(totalPoints - 100) < 0.01
                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : 'bg-zinc-100 text-zinc-800 border-zinc-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
                   }`}
                 >
                   {totalPoints} Poin
@@ -2384,7 +2540,7 @@ export default function ExamPackageList() {
                         </span>
                       </div>
                       <span className="text-xs font-mono font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                        {q.points || 10} Poin
+                        {q.points !== undefined && q.points !== null ? Number(q.points) : 10} Poin
                       </span>
                     </div>
 
@@ -2520,6 +2676,71 @@ export default function ExamPackageList() {
               className="px-4 py-2 bg-slate-900 hover:bg-slate-800 active:scale-[0.98] text-white rounded-lg text-xs font-semibold shadow-xs transition cursor-pointer"
             >
               Tutup Pratinjau
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* ======================================================== */}
+      {/* 7. MODAL KONFIRMASI BOBOT POIN != 100 (OPSI B)           */}
+      {/* ======================================================== */}
+      <Modal
+        isOpen={isPointsConfirmOpen}
+        onClose={() => setIsPointsConfirmOpen(false)}
+        title="Konfirmasi Total Bobot Poin Paket Soal"
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs leading-relaxed flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              Total bobot poin dari <b>{questions.length} butir soal</b> saat ini adalah{' '}
+              <b className="font-mono">{totalPoints} Poin</b> (belum tepat <b>100 Poin</b>).
+              Pilih tindakan penyesuaian otomatis di bawah ini atau simpan apa adanya:
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={async () => {
+                const balanced = distributeEqualPoints100(questions);
+                setQuestions(balanced);
+                await commitSavePackage(balanced);
+              }}
+              className="w-full px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2 shadow-xs transition cursor-pointer"
+            >
+              <Calculator className="w-4 h-4" />
+              <span>Bagi Rata Otomatis (= 100 Poin) & Simpan</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={async () => {
+                const scaled = scaleProportionalPoints100(questions);
+                setQuestions(scaled);
+                await commitSavePackage(scaled);
+              }}
+              className="w-full px-3.5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2 shadow-xs transition cursor-pointer"
+            >
+              <Scale className="w-4 h-4" />
+              <span>Skalakan Proporsional (= 100 Poin) & Simpan</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => commitSavePackage(questions)}
+              className="w-full px-3.5 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-800 border border-zinc-300 rounded-lg text-xs font-semibold transition cursor-pointer"
+            >
+              Simpan Apa Adanya ({totalPoints} Poin)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsPointsConfirmOpen(false)}
+              className="w-full px-3.5 py-2 bg-white hover:bg-zinc-50 text-zinc-600 border border-zinc-200 rounded-lg text-xs font-medium transition cursor-pointer"
+            >
+              Batal & Edit Manual
             </button>
           </div>
         </div>

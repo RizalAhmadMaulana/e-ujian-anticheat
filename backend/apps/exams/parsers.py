@@ -4,11 +4,13 @@ import uuid
 import zipfile
 import posixpath
 import xml.etree.ElementTree as ET
+from decimal import Decimal
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from django.conf import settings
 from docx import Document
+from .services import parse_decimal_points
 
 def get_media_dir():
     media_dir = os.path.join(settings.BASE_DIR, 'media', 'questions')
@@ -27,7 +29,7 @@ def parse_docx_questions(docx_file):
     q_number_regex = re.compile(r'^(?:soal\s*)?(\d+)[\.\)]\s*(.*)', re.IGNORECASE)
     option_regex = re.compile(r'^([A-Ea-e])[\.\)]\s*(.*)')
     key_regex = re.compile(r'^(?:kunci|kunci jawaban|jawaban)\s*:\s*(.*)', re.IGNORECASE)
-    points_regex = re.compile(r'^(?:poin|bobot)\s*:\s*(\d+)', re.IGNORECASE)
+    points_regex = re.compile(r'^(?:poin|bobot)\s*:\s*([0-9]+(?:[.,][0-9]+)?)', re.IGNORECASE)
 
     for p in doc.paragraphs:
         text = p.text.strip()
@@ -79,10 +81,10 @@ def parse_docx_questions(docx_file):
                 current_q['keys'] = [k.strip().upper() for k in re.split(r'[,;\s]+', raw_keys) if k.strip()]
             continue
 
-        # 3. Cek apakah ini Bobot Poin
+        # 3. Cek apakah ini Bobot Poin (mendukung koma/titik desimal)
         pt_match = points_regex.match(text)
         if pt_match:
-            current_q['points'] = int(pt_match.group(1))
+            current_q['points'] = parse_decimal_points(pt_match.group(1), default=Decimal('10.00'))
             continue
 
         # 4. Cek apakah ini Opsi Jawaban (A, B, C, D, E)
@@ -332,10 +334,9 @@ def parse_excel_questions(excel_file):
             q_type = 'MATCHING_PAIR'
 
         poin_val = sheet.cell(row=row_idx, column=10).value
-        try:
-            points = int(poin_val) if poin_val else 10
-        except:
-            points = 10
+        raw_poin_str = str(poin_val).strip().upper() if poin_val is not None else ''
+        points_is_auto = (raw_poin_str == '' or raw_poin_str == 'AUTO')
+        points = parse_decimal_points(poin_val, default=Decimal('10.00'))
 
         key_val = str(sheet.cell(row=row_idx, column=9).value or '').strip()
         keys = [k.strip().upper() for k in re.split(r'[,;\s]+', key_val) if k.strip()]
@@ -376,6 +377,7 @@ def parse_excel_questions(excel_file):
             'image_url': q_img_url,
             'question_type': q_type,
             'points': points,
+            'points_is_auto': points_is_auto,
             'options': options,
             'keys': keys,
             'extra_data': extra_data
@@ -423,12 +425,12 @@ def generate_question_excel_template():
         cell.alignment = Alignment(horizontal="center", vertical="center")
         cell.border = thin_border
 
-    # Sample Data
+    # Sample Data (Tetap 10 kolom identik; mendukung angka bulat, desimal titik/koma, maupun kata AUTO, total contoh = 100)
     samples = [
-        (1, "PILIHAN GANDA", "Berapakah hasil dari $2^{3} + \\sqrt{16}$?", "8", "10", "12", "14", "16", "C", 10),
-        (2, "KOMPLEKS", "Pilihlah zat yang tergolong unsur kimia! (Bisa lebih dari 1)", "Oksigen ($O_{2}$)", "Air ($H_{2}O$)", "Besi ($Fe$)", "Garam ($NaCl$)", "Emas ($Au$)", "A, C, E", 15),
-        (3, "ISIAN", "Ibukota negara Indonesia saat ini adalah...", "", "", "", "", "", "Jakarta / Nusantara", 10),
-        (4, "ESAI", "Jelaskan hukum kekekalan energi beserta contoh penerapannya dalam kehidupan sehari-hari!", "", "", "", "", "", "", 20)
+        (1, "PILIHAN GANDA", "Berapakah hasil dari $2^{3} + \\sqrt{16}$?", "8", "10", "12", "14", "16", "C", 22.5),
+        (2, "KOMPLEKS", "Pilihlah zat yang tergolong unsur kimia! (Bisa lebih dari 1)", "Oksigen ($O_{2}$)", "Air ($H_{2}O$)", "Besi ($Fe$)", "Garam ($NaCl$)", "Emas ($Au$)", "A, C, E", 27.5),
+        (3, "ISIAN", "Ibukota negara Indonesia saat ini adalah...", "", "", "", "", "", "Jakarta / Nusantara", 25),
+        (4, "ESAI", "Jelaskan hukum kekekalan energi beserta contoh penerapannya dalam kehidupan sehari-hari!", "", "", "", "", "", "", 25)
     ]
     for s in samples:
         ws.append(s)
@@ -439,6 +441,8 @@ def generate_question_excel_template():
             cell.border = thin_border
             if c in [1, 9, 10]:
                 cell.alignment = Alignment(horizontal="center")
+            if c == 10:
+                cell.number_format = "0.##"
 
     # Column dimensions
     col_widths = [8, 28, 45, 20, 20, 20, 20, 20, 25, 14]

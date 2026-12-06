@@ -1,6 +1,76 @@
 import urllib.parse
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from apps.exams.models import Question, QuestionOption
+
+
+def parse_decimal_points(val, default=Decimal('10.00')) -> Decimal:
+    """
+    Mengonversi nilai bobot poin (angka, string titik '2.5', atau string koma '2,5')
+    menjadi Decimal presisi 2 angka di belakang koma.
+    """
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, Decimal):
+        dec = val
+    else:
+        raw = str(val).strip()
+        if not raw or raw.upper() == 'AUTO':
+            return default
+        # Normalisasi koma Indonesia menjadi titik desimal standar & hapus spasi
+        normalized = raw.replace(' ', '').replace(',', '.')
+        try:
+            dec = Decimal(normalized)
+        except (InvalidOperation, ValueError):
+            return default
+
+    if dec < Decimal('0'):
+        return default
+    return dec.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+
+def rebalance_package_questions_to_100(package, mode='equal') -> int:
+    """
+    Menghitung ulang bobot poin seluruh butir soal dalam satu paket agar totalnya tepat 100.00.
+    mode:
+      - 'equal': bagi rata 100.00 ke seluruh soal (cth: 40 soal -> @2.50; 30 soal -> 3.33 / 3.34).
+      - 'proportional': skalakan bobot saat ini secara proporsional agar total menjadi 100.00.
+    """
+    questions = list(package.questions.order_by('order_number', 'id'))
+    count = len(questions)
+    if count == 0:
+        return 0
+
+    target_cents = 10000  # 100.00 dalam satuan sen (0.01)
+
+    if mode == 'proportional':
+        raw_weights = [max(Decimal('0.00'), parse_decimal_points(q.points, default=Decimal('0.00'))) for q in questions]
+        total_weight = sum(raw_weights)
+        if total_weight > Decimal('0.00'):
+            exact_cents = [(w * Decimal(target_cents)) / total_weight for w in raw_weights]
+            floor_cents = [int(ec.to_integral_value(rounding=ROUND_DOWN)) for ec in exact_cents]
+            remainders = sorted(
+                range(count),
+                key=lambda i: exact_cents[i] - Decimal(floor_cents[i]),
+                reverse=True
+            )
+            diff = target_cents - sum(floor_cents)
+            for idx in remainders[:max(0, diff)]:
+                floor_cents[idx] += 1
+
+            for q, cents in zip(questions, floor_cents):
+                q.points = (Decimal(cents) / Decimal(100)).quantize(Decimal('0.01'))
+            Question.objects.bulk_update(questions, ['points'], batch_size=100)
+            return count
+
+    # Default / Fallback: 'equal' (bagi rata tepat 100.00)
+    base_cents, rem = divmod(target_cents, count)
+    for idx, q in enumerate(questions):
+        # Distribusikan sisa 0.01 merata dari soal akhir atau awal agar adil
+        q_cents = base_cents + (1 if idx >= count - rem else 0)
+        q.points = (Decimal(q_cents) / Decimal(100)).quantize(Decimal('0.01'))
+
+    Question.objects.bulk_update(questions, ['points'], batch_size=100)
+    return count
 
 def sanitize_and_format_embed_url(raw_url: str) -> str:
     """
@@ -63,7 +133,7 @@ def calculate_auto_grading_score(attempt, answers_dict: dict) -> Decimal:
         if student_ans is None:
             continue
 
-        q_points = Decimal(str(q.points or 10))
+        q_points = Decimal(str(q.points if q.points is not None else 10))
 
         # 1. Pilihan Ganda Biasa (Single Option)
         if q.question_type == Question.QuestionTypeChoices.MULTIPLE_CHOICE:

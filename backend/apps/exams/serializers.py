@@ -1,8 +1,19 @@
+from decimal import Decimal
 from rest_framework import serializers
 from apps.accounts.models import ClassRoom
 from .models import ExamPackage, Question, QuestionOption, ExamSession
-from .services import sanitize_and_format_embed_url
+from .services import sanitize_and_format_embed_url, parse_decimal_points
 from .tokens import get_session_tokens
+
+
+class DecimalPointField(serializers.DecimalField):
+    """
+    Serializer field yang menerima angka desimal maupun format string koma Indonesia ('2,5' -> '2.5').
+    """
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            data = data.strip().replace(',', '.')
+        return super().to_internal_value(data)
 
 class QuestionOptionSerializer(serializers.ModelSerializer):
     image_url = serializers.CharField(required=False, allow_blank=True, allow_null=True)
@@ -52,6 +63,13 @@ class QuestionSerializer(serializers.ModelSerializer):
     text = serializers.CharField(source='question_text', required=False, allow_blank=True)
     order = serializers.IntegerField(source='order_number', required=False)
     imageUrl = serializers.CharField(source='image_url', required=False, allow_blank=True, allow_null=True)
+    points = DecimalPointField(
+        max_digits=6,
+        decimal_places=2,
+        coerce_to_string=False,
+        required=False,
+        default=Decimal('10.00')
+    )
 
     class Meta:
         model = Question
@@ -82,6 +100,8 @@ class QuestionSerializer(serializers.ModelSerializer):
         data['questionType'] = instance.question_type
         data['orderNumber'] = instance.order_number
         data['extraData'] = instance.extra_data or {}
+        if instance.points is not None:
+            data['points'] = float(instance.points)
 
         request = self.context.get('request')
         is_student = False
@@ -152,7 +172,8 @@ class ExamPackageSerializer(serializers.ModelSerializer):
                 q_img = q_data.get('image_url') or q_data.get('imageUrl') or None
                 q_order = q_data.get('order_number') or q_data.get('order', q_idx + 1)
                 q_type = q_data.get('question_type', Question.QuestionTypeChoices.MULTIPLE_CHOICE)
-                q_pts = q_data.get('points', 10)
+                raw_pts = q_data.get('points', None)
+                q_pts = parse_decimal_points(raw_pts, default=Decimal('10.00')) if raw_pts is not None else Decimal('10.00')
                 q_extra = q_data.get('extra_data', {})
 
                 question = Question.objects.create(
@@ -203,7 +224,8 @@ class ExamPackageSerializer(serializers.ModelSerializer):
                 q_img = q_data.get('image_url') or q_data.get('imageUrl') or None
                 q_order = q_data.get('order_number') or q_data.get('order', q_idx + 1)
                 q_type = q_data.get('question_type', Question.QuestionTypeChoices.MULTIPLE_CHOICE)
-                q_pts = q_data.get('points', 10)
+                raw_pts = q_data.get('points', None)
+                q_pts = parse_decimal_points(raw_pts, default=Decimal('10.00')) if raw_pts is not None else Decimal('10.00')
                 q_extra = q_data.get('extra_data', {})
 
                 question = Question.objects.create(

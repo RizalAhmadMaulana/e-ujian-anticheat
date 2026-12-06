@@ -1,4 +1,5 @@
 import uuid
+from decimal import Decimal
 from django.db import models
 from django.conf import settings
 from apps.accounts.models import ClassRoom
@@ -64,7 +65,12 @@ class Question(models.Model):
         default=QuestionTypeChoices.MULTIPLE_CHOICE,
         verbose_name="Tipe Pertanyaan"
     )
-    points = models.IntegerField(default=10, verbose_name="Bobot Poin")
+    points = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        default=Decimal('10.00'),
+        verbose_name="Bobot Poin"
+    )
     order_number = models.IntegerField(default=1, verbose_name="Nomor Urut")
     extra_data = models.JSONField(default=dict, blank=True, verbose_name="Data Format Tambahan")
 

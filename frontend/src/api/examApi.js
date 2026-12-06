@@ -47,11 +47,12 @@ export const uploadExamImageApi = async (file) => {
 // -------------------------------------------------------------
 // IMPORT MASSAL SOAL (WORD .DOCX & EXCEL .XLSX) + TEMPLATE
 // -------------------------------------------------------------
-export const importDocxQuestionsApi = async (file, packageId = null, title = '', subjectName = '') => {
+export const importDocxQuestionsApi = async (file, packageId = null, title = '', subjectName = '', rebalanceMode = '') => {
   const formData = new FormData();
   formData.append('file', file);
   if (title) formData.append('title', title);
   if (subjectName) formData.append('subject_name', subjectName);
+  if (rebalanceMode) formData.append('rebalance_mode', rebalanceMode);
 
   const url = packageId 
     ? `/exams/packages/${packageId}/import-docx/` 
@@ -63,11 +64,12 @@ export const importDocxQuestionsApi = async (file, packageId = null, title = '',
   return response.data;
 };
 
-export const importExcelQuestionsApi = async (file, packageId = null, title = '', subjectName = '') => {
+export const importExcelQuestionsApi = async (file, packageId = null, title = '', subjectName = '', rebalanceMode = '') => {
   const formData = new FormData();
   formData.append('file', file);
   if (title) formData.append('title', title);
   if (subjectName) formData.append('subject_name', subjectName);
+  if (rebalanceMode) formData.append('rebalance_mode', rebalanceMode);
 
   const url = packageId 
     ? `/exams/packages/${packageId}/import-excel/` 

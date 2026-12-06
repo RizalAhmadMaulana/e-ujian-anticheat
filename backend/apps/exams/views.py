@@ -3,6 +3,7 @@ import uuid
 import random
 import copy
 import mimetypes
+from decimal import Decimal
 from io import BytesIO
 from django.conf import settings
 from django.db import transaction
@@ -17,7 +18,11 @@ from rest_framework.parsers import MultiPartParser, FormParser
 
 from .models import ExamPackage, ExamSession, Question, QuestionOption
 from .serializers import ExamPackageSerializer, ExamSessionSerializer
-from .services import calculate_auto_grading_score
+from .services import (
+    calculate_auto_grading_score,
+    parse_decimal_points,
+    rebalance_package_questions_to_100,
+)
 from .tokens import is_valid_entry_token, get_session_tokens
 from .parsers import parse_docx_questions, parse_excel_questions, generate_question_excel_template
 from apps.accounts.permissions import IsTeacherRole
@@ -786,6 +791,57 @@ class DownloadQuestionTemplateExcelView(APIView):
         return response
 
 
+def _save_imported_questions(package, parsed_questions, is_append=False, rebalance_mode=''):
+    """Menyimpan butir soal hasil import (Word/Excel) dan menghitung ulang bobot poin bila perlu."""
+    start_order = package.questions.count()
+    created_count = 0
+    has_auto_points = False
+
+    for idx, q_data in enumerate(parsed_questions):
+        options_data = q_data.pop('options', [])
+        q_data.pop('keys', None)
+        if q_data.pop('points_is_auto', False):
+            has_auto_points = True
+        order_num = start_order + idx + 1
+        q_points = parse_decimal_points(q_data.get('points'), default=Decimal('10.00'))
+
+        question = Question.objects.create(
+            package=package,
+            question_text=q_data.get('question_text', ''),
+            image_url=q_data.get('image_url') or None,
+            question_type=q_data.get('question_type', 'MULTIPLE_CHOICE'),
+            points=q_points,
+            order_number=order_num,
+            extra_data=q_data.get('extra_data', {})
+        )
+        for opt_data in options_data:
+            QuestionOption.objects.create(
+                question=question,
+                option_label=opt_data.get('option_label', 'A'),
+                option_text=opt_data.get('option_text', ''),
+                is_correct=opt_data.get('is_correct', False)
+            )
+        created_count += 1
+
+    mode_clean = str(rebalance_mode or '').strip().lower()
+    rebalanced = False
+    if is_append:
+        # Saat +Import ke paket yang sudah ada, hitung ulang total bobot menjadi 100 kecuali mode='none'
+        if mode_clean != 'none':
+            target_mode = 'proportional' if mode_clean == 'proportional' else 'equal'
+            rebalance_package_questions_to_100(package, mode=target_mode)
+            rebalanced = True
+    else:
+        if mode_clean in ('equal', 'proportional'):
+            rebalance_package_questions_to_100(package, mode=mode_clean)
+            rebalanced = True
+        elif has_auto_points and mode_clean != 'none':
+            rebalance_package_questions_to_100(package, mode='equal')
+            rebalanced = True
+
+    return created_count, rebalanced
+
+
 class ImportDocxQuestionsView(APIView):
     """
     POST /api/exams/packages/import-docx/
@@ -824,37 +880,22 @@ class ImportDocxQuestionsView(APIView):
                 teacher=request.user
             )
 
-        # Tambahkan pertanyaan dan opsi
-        start_order = package.questions.count()
-        created_count = 0
-        for idx, q_data in enumerate(parsed_questions):
-            options_data = q_data.pop('options', [])
-            q_data.pop('keys', None)
-            order_num = start_order + idx + 1
-            question = Question.objects.create(
-                package=package,
-                question_text=q_data.get('question_text', ''),
-                image_url=q_data.get('image_url') or None,
-                question_type=q_data.get('question_type', 'MULTIPLE_CHOICE'),
-                points=q_data.get('points', 10),
-                order_number=order_num,
-                extra_data=q_data.get('extra_data', {})
-            )
-            for opt_data in options_data:
-                QuestionOption.objects.create(
-                    question=question,
-                    option_label=opt_data.get('option_label', 'A'),
-                    option_text=opt_data.get('option_text', ''),
-                    is_correct=opt_data.get('is_correct', False)
-                )
-            created_count += 1
+        rebalance_mode = request.data.get('rebalance_mode', '')
+        created_count, rebalanced = _save_imported_questions(
+            package, parsed_questions, is_append=bool(pk), rebalance_mode=rebalance_mode
+        )
+
+        msg = f'Berhasil mengimpor {created_count} butir soal dari dokumen Word.'
+        if rebalanced:
+            msg += ' Bobot poin seluruh soal pada paket ini otomatis dihitung ulang agar Total = 100 Poin.'
 
         serializer = ExamPackageSerializer(package, context={'request': request})
         return Response({
             'success': True,
-            'message': f'Berhasil mengimpor {created_count} butir soal dari dokumen Word.',
+            'message': msg,
             'package': serializer.data,
-            'imported_count': created_count
+            'imported_count': created_count,
+            'rebalanced': rebalanced,
         }, status=status.HTTP_201_CREATED)
 
 
@@ -896,36 +937,22 @@ class ImportExcelQuestionsView(APIView):
                 teacher=request.user
             )
 
-        start_order = package.questions.count()
-        created_count = 0
-        for idx, q_data in enumerate(parsed_questions):
-            options_data = q_data.pop('options', [])
-            q_data.pop('keys', None)
-            order_num = start_order + idx + 1
-            question = Question.objects.create(
-                package=package,
-                question_text=q_data.get('question_text', ''),
-                image_url=q_data.get('image_url') or None,
-                question_type=q_data.get('question_type', 'MULTIPLE_CHOICE'),
-                points=q_data.get('points', 10),
-                order_number=order_num,
-                extra_data=q_data.get('extra_data', {})
-            )
-            for opt_data in options_data:
-                QuestionOption.objects.create(
-                    question=question,
-                    option_label=opt_data.get('option_label', 'A'),
-                    option_text=opt_data.get('option_text', ''),
-                    is_correct=opt_data.get('is_correct', False)
-                )
-            created_count += 1
+        rebalance_mode = request.data.get('rebalance_mode', '')
+        created_count, rebalanced = _save_imported_questions(
+            package, parsed_questions, is_append=bool(pk), rebalance_mode=rebalance_mode
+        )
+
+        msg = f'Berhasil mengimpor {created_count} butir soal dari berkas Excel.'
+        if rebalanced:
+            msg += ' Bobot poin seluruh soal pada paket ini otomatis dihitung ulang agar Total = 100 Poin.'
 
         serializer = ExamPackageSerializer(package, context={'request': request})
         return Response({
             'success': True,
-            'message': f'Berhasil mengimpor {created_count} butir soal dari berkas Excel.',
+            'message': msg,
             'package': serializer.data,
-            'imported_count': created_count
+            'imported_count': created_count,
+            'rebalanced': rebalanced,
         }, status=status.HTTP_201_CREATED)
 
 
@@ -1143,7 +1170,7 @@ class SessionStudentResultsView(APIView):
         package = session.package
         questions = list(Question.objects.filter(package=package).prefetch_related('options').order_by('order_number')) if package else []
         total_questions_count = len(questions)
-        total_max_points = sum(q.points for q in questions)
+        total_max_points = round(sum(float(q.points if q.points is not None else 0) for q in questions), 2)
         essay_questions = [q for q in questions if q.question_type == Question.QuestionTypeChoices.ESSAY]
         has_essay = len(essay_questions) > 0
 
@@ -1381,7 +1408,7 @@ class StudentAttemptDetailBreakdownView(APIView):
 
         for q in questions:
             student_ans = answers.get(str(q.id)) or answers.get(f"q_{q.order_number}")
-            q_points = q.points or 10
+            q_points = float(q.points) if q.points is not None else 10.0
 
             status_item = "UNANSWERED"
             earned_points = 0.0
@@ -1594,7 +1621,7 @@ class StudentAttemptDetailBreakdownView(APIView):
             "session_title": session.package.title if session.package else "Sesi Ujian",
             "subject_name": package.subject_name if package else "-",
             "total_score": float(attempt.total_score) if attempt.total_score is not None else 0.0,
-            "total_max_points": sum(q.points for q in questions),
+            "total_max_points": round(sum(float(q.points if q.points is not None else 0) for q in questions), 2),
             "total_correct": total_correct_count,
             "total_incorrect": total_incorrect_count,
             "total_questions": len(questions),
