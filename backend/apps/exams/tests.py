@@ -22,7 +22,7 @@ from apps.exams.tokens import (
     is_valid_entry_token,
     is_valid_supervisor_pin,
 )
-from apps.proctoring.models import StudentAttempt
+from apps.proctoring.models import StudentAttempt, StudentAttemptHistory
 
 User = get_user_model()
 
@@ -244,3 +244,151 @@ class DecimalPointsAndDynamicRebalanceTests(APITestCase):
         attempt = StudentAttempt.objects.create(session=session, student=self.student)
         score = calculate_auto_grading_score(attempt, answers)
         self.assertEqual(score, Decimal('100.00'))
+
+
+class MultiAttemptRemedialAndResultsTests(APITestCase):
+    def setUp(self):
+        self.class_ixc = ClassRoom.objects.create(name='IXC', academic_year='2026/2027')
+        self.class_ixd = ClassRoom.objects.create(name='IXD', academic_year='2026/2027')
+        self.teacher = User.objects.create(
+            username='198501012010011011',
+            full_name='Supeni S.Pd',
+            role=User.RoleChoices.TEACHER,
+            nip='198501012010011011',
+            is_staff=True,
+        )
+        self.s_finished = User.objects.create(
+            username='0117000001',
+            full_name='Rizal Selesai',
+            role=User.RoleChoices.STUDENT,
+            nisn='0117000001',
+            classroom=self.class_ixc,
+        )
+        self.s_working = User.objects.create(
+            username='0117000002',
+            full_name='Budi Belum Selesai',
+            role=User.RoleChoices.STUDENT,
+            nisn='0117000002',
+            classroom=self.class_ixc,
+        )
+        self.s_other_class = User.objects.create(
+            username='0117000003',
+            full_name='Siti Kelas Lain',
+            role=User.RoleChoices.STUDENT,
+            nisn='0117000003',
+            classroom=self.class_ixd,
+        )
+        self.pkg = ExamPackage.objects.create(
+            teacher=self.teacher,
+            title='PH REMIDI MULTI',
+            subject_name='IPA',
+            exam_type=ExamPackage.ExamTypeChoices.NATIVE_QUESTIONS,
+        )
+        self.questions = []
+        for i in range(1, 3):
+            q = Question.objects.create(
+                package=self.pkg,
+                question_text=f"Soal {i}",
+                points=Decimal('50.00'),
+                order_number=i,
+            )
+            QuestionOption.objects.create(question=q, option_label='A', option_text='Benar', is_correct=True)
+            QuestionOption.objects.create(question=q, option_label='B', option_text='Salah', is_correct=False)
+            self.questions.append(q)
+
+        now = timezone.now()
+        self.session = ExamSession.objects.create(
+            package=self.pkg,
+            allow_all_classes=True,
+            start_time=now - timedelta(minutes=10),
+            end_time=now + timedelta(hours=1),
+            entry_password='MSK-REMD',
+            is_active=True,
+        )
+
+    def test_multi_attempt_history_no_max_override_and_excel_3_sheets(self):
+        # 1. Siswa Rizal mengerjakan Pengerjaan 1 -> nilai 50.00 (1 benar, 1 salah)
+        self.client.force_authenticate(user=self.s_finished)
+        start_url = reverse('session_start_exam', kwargs={'session_id': self.session.id})
+        finish_url = reverse('session_finish_exam', kwargs={'session_id': self.session.id})
+        self.client.post(start_url, {'screen_orientation': 'PORTRAIT'}, format='json')
+        self.client.post(finish_url, {
+            'answers': {str(self.questions[0].id): 'A', str(self.questions[1].id): 'B'}
+        }, format='json')
+
+        att = StudentAttempt.objects.get(session=self.session, student=self.s_finished)
+        self.assertEqual(att.total_score, Decimal('50.00'))
+
+        # Siswa lain masih WORKING di IXC & siswa kelas IXD sudah SUBMITTED
+        StudentAttempt.objects.create(
+            session=self.session,
+            student=self.s_working,
+            status=StudentAttempt.AttemptStatus.WORKING,
+        )
+        StudentAttempt.objects.create(
+            session=self.session,
+            student=self.s_other_class,
+            status=StudentAttempt.AttemptStatus.SUBMITTED,
+            total_score=Decimal('100.00'),
+            finished_at=timezone.now(),
+        )
+
+        # 2. Guru klik Buka Semua Remidi khusus kelas IXC -> hanya Rizal dibuka, Budi (WORKING) & Siti (IXD) tidak
+        self.client.force_authenticate(user=self.teacher)
+        bulk_url = reverse('session_open_remedial_bulk', kwargs={'session_id': self.session.id})
+        bulk_res = self.client.post(bulk_url, {'classroom': self.class_ixc.id}, format='json')
+        self.assertEqual(bulk_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(bulk_res.data['opened_count'], 1)
+        self.assertEqual(bulk_res.data['skipped_unfinished_count'], 1)
+
+        # Cek Rekap Nilai IXC saat menunggu siswa mengerjakan Pengerjaan 2 -> tampil 2 baris (50 & Menunggu Siswa)
+        results_url = reverse('session_student_results', kwargs={'session_id': self.session.id})
+        res_wait = self.client.get(results_url, {'classroom': self.class_ixc.id})
+        rizal_wait = next(s for s in res_wait.data['students'] if s['student_id'] == str(self.s_finished.id))
+        self.assertEqual(len(rizal_wait['attempts']), 2)
+        self.assertEqual(rizal_wait['attempts'][0]['total_score'], 50.0)
+        self.assertEqual(rizal_wait['attempts'][1]['status'], 'REMEDIAL_WAITING')
+
+        # 3. Tes batal remidi sebelum siswa mulai -> Pengerjaan 1 tetap utuh
+        rem_url = reverse('session_open_student_remedial', kwargs={'session_id': self.session.id, 'student_id': self.s_finished.id})
+        self.client.post(rem_url, {'action': 'close'}, format='json')
+        self.client.post(rem_url, {'action': 'open'}, format='json')
+
+        # 4. Rizal mengerjakan Pengerjaan 2 -> nilai 100.00
+        self.client.force_authenticate(user=self.s_finished)
+        self.client.post(start_url, {'screen_orientation': 'PORTRAIT'}, format='json')
+        self.client.post(finish_url, {
+            'answers': {str(self.questions[0].id): 'A', str(self.questions[1].id): 'A'}
+        }, format='json')
+
+        # 5. Guru buka remidi lagi dan siswa dapat 0.00 pada Pengerjaan 3 (tidak ditimpa max=100!)
+        self.client.force_authenticate(user=self.teacher)
+        self.client.post(rem_url, {'action': 'open'}, format='json')
+        self.client.force_authenticate(user=self.s_finished)
+        self.client.post(start_url, {'screen_orientation': 'PORTRAIT'}, format='json')
+        self.client.post(finish_url, {
+            'answers': {str(self.questions[0].id): 'B', str(self.questions[1].id): 'B'}
+        }, format='json')
+
+        self.client.force_authenticate(user=self.teacher)
+        res_final = self.client.get(results_url, {'classroom': self.class_ixc.id})
+        rizal_final = next(s for s in res_final.data['students'] if s['student_id'] == str(self.s_finished.id))
+        scores = [a['total_score'] for a in rizal_final['attempts']]
+        self.assertEqual(scores, [50.0, 100.0, 0.0])
+        # KPI rata-rata IXC menggunakan nilai pengerjaan terbaru (0.0)
+        self.assertEqual(res_final.data['statistics']['average_score'], 0.0)
+
+        # Breakdown Pengerjaan 1 vs 2 berbeda
+        h1_id = rizal_final['attempts'][0]['history_id']
+        bd_url = reverse('attempt_detail_breakdown', kwargs={'attempt_id': att.id})
+        bd1 = self.client.get(bd_url, {'history_id': h1_id})
+        self.assertEqual(bd1.data['attempt_number'], 1)
+        self.assertEqual(bd1.data['total_score'], 50.0)
+
+        # Download Excel menghasilkan sheet Pengerjaan 1, 2, 3 + Kunci Jawaban & catatan jumlah peserta remidi
+        excel_url = reverse('session_export_results_excel', kwargs={'session_id': self.session.id})
+        ex_res = self.client.get(excel_url, {'classroom': self.class_ixc.id, 'status': 'SUBMITTED'})
+        self.assertEqual(ex_res.status_code, status.HTTP_200_OK)
+        wb = openpyxl.load_workbook(BytesIO(ex_res.content))
+        self.assertEqual(wb.sheetnames, ['Rekap Pengerjaan 1', 'Rekap Pengerjaan 2', 'Rekap Pengerjaan 3', 'Kunci Jawaban & Butir Soal'])
+        self.assertIn('Jumlah Peserta yang Mengikuti Remidi = 1 Siswa', str(wb['Rekap Pengerjaan 2']['A8'].value))

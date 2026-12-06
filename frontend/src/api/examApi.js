@@ -202,8 +202,11 @@ export const getSessionStudentResultsApi = async (sessionId, classroomId = null)
   return response.data;
 };
 
-export const getStudentAttemptBreakdownApi = async (attemptId) => {
-  const response = await axiosInstance.get(`/exams/attempts/${attemptId}/breakdown/`);
+export const getStudentAttemptBreakdownApi = async (attemptId, historyId = null, attemptNumber = null) => {
+  const params = {};
+  if (historyId) params.history_id = historyId;
+  if (attemptNumber) params.attempt_number = attemptNumber;
+  const response = await axiosInstance.get(`/exams/attempts/${attemptId}/breakdown/`, { params });
   return response.data;
 };
 
@@ -249,6 +252,18 @@ export const openStudentRemedialApi = async (sessionId, studentId, action = 'ope
   return response.data;
 };
 
+export const openBulkRemedialApi = async (sessionId, classroomId = null, action = 'open') => {
+  const payload = { action };
+  if (classroomId && String(classroomId).toUpperCase() !== 'ALL') {
+    payload.classroom = classroomId;
+  }
+  const response = await axiosInstance.post(
+    `/exams/sessions/${sessionId}/open-remedial-bulk/`,
+    payload
+  );
+  return response.data;
+};
+
 export const examApi = {
   getPackagesApi,
   getPackageDetailApi,
@@ -277,6 +292,7 @@ export const examApi = {
   getStudentAttemptBreakdownApi,
   downloadSessionResultsExcelApi,
   openStudentRemedialApi,
+  openBulkRemedialApi,
 
   // Aliases for compatibility
   getPackages: getPackagesApi,

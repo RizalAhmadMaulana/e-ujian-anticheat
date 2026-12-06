@@ -130,3 +130,61 @@ class ViolationLog(models.Model):
     def __str__(self):
         return f"[{self.detected_at.strftime('%H:%M:%S')}] {self.attempt.student.full_name} - {self.violation_type}"
 
+
+class StudentAttemptHistory(models.Model):
+    """
+    Arsip riwayat lengkap setiap pengerjaan (Pengerjaan 1, Pengerjaan 2, dst.)
+    agar nilai, waktu selesai, durasi, pelanggaran, dan lembar jawaban per percobaan
+    tetap tersimpan utuh dan dapat dilihat/diekspor guru secara transparan.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    attempt = models.ForeignKey(
+        StudentAttempt,
+        on_delete=models.CASCADE,
+        related_name='histories',
+        verbose_name="Sesi Pengerjaan Aktif"
+    )
+    session = models.ForeignKey(
+        ExamSession,
+        on_delete=models.CASCADE,
+        related_name='attempt_histories',
+        verbose_name="Sesi Ujian"
+    )
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='attempt_histories',
+        verbose_name="Siswa Peserta"
+    )
+    attempt_number = models.PositiveIntegerField(default=1, verbose_name="Pengerjaan Ke-")
+    status = models.CharField(
+        max_length=30,
+        choices=StudentAttempt.AttemptStatus.choices,
+        default=StudentAttempt.AttemptStatus.SUBMITTED,
+        verbose_name="Status Pengerjaan"
+    )
+    answers_json = models.JSONField(default=dict, blank=True, verbose_name="Jawaban Siswa (JSON)")
+    essay_scores = models.JSONField(default=dict, blank=True, verbose_name="Penilaian Esai Guru (JSON)")
+    violation_count = models.IntegerField(default=0, verbose_name="Total Pelanggaran")
+    correct_count = models.IntegerField(default=0, verbose_name="Jumlah Jawaban Benar")
+    total_score = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        verbose_name="Skor Akhir"
+    )
+    started_at = models.DateTimeField(null=True, blank=True, verbose_name="Waktu Mulai")
+    finished_at = models.DateTimeField(null=True, blank=True, verbose_name="Waktu Selesai")
+    archived_at = models.DateTimeField(auto_now_add=True, verbose_name="Waktu Diarsipkan")
+
+    class Meta:
+        db_table = 'student_attempt_histories'
+        verbose_name = 'Riwayat Pengerjaan Siswa'
+        verbose_name_plural = 'Daftar Riwayat Pengerjaan Siswa'
+        unique_together = ('attempt', 'attempt_number')
+        ordering = ['attempt_number', 'archived_at']
+
+    def __str__(self):
+        return f"{self.student.full_name} - Pengerjaan {self.attempt_number} ({self.total_score})"
+

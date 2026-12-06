@@ -217,32 +217,159 @@ def calculate_auto_grading_score(attempt, answers_dict: dict) -> Decimal:
 
     total_score += essay_total
 
-    # =========================================================================
-    # LOGIKA REMIDI: PRESERVASI NILAI AWAL & JAMINAN NILAI TERTINGGI (MAX)
-    # =========================================================================
-    prev_score_val = None
-    if isinstance(attempt.answers_json, dict) and '_previous_score' in attempt.answers_json:
-        prev_score_val = attempt.answers_json.get('_previous_score')
-    elif isinstance(answers_dict, dict) and '_previous_score' in answers_dict:
-        prev_score_val = answers_dict.get('_previous_score')
-
-    if prev_score_val is not None:
-        try:
-            prev_dec = Decimal(str(prev_score_val))
-            remedial_score = total_score
-            # Aturan Mutlak: Sistem secara otomatis mengambil dan mencatat NILAI TERTINGGI
-            highest_score = max(prev_dec, remedial_score)
-            answers_dict['_previous_score'] = float(prev_dec)
-            answers_dict['_remedial_score'] = float(remedial_score)
-            answers_dict['_highest_score'] = float(highest_score)
-            answers_dict['_remedial_allowed'] = False
-            total_score = highest_score
-        except Exception:
-            pass
+    # Pertahankan metadata nomor pengerjaan & status remidi pada answers_json
+    # tanpa menimpa skor menggunakan logika nilai tertinggi (max),
+    # sehingga setiap pengerjaan mencatat nilainya masing-masing secara transparan.
+    existing_json = attempt.answers_json if isinstance(attempt.answers_json, dict) else {}
+    merged_answers = dict(answers_dict) if isinstance(answers_dict, dict) else {}
+    for meta_key in ('_attempt_number', '_remedial_allowed', '_is_remedial', '_next_attempt_number'):
+        if meta_key in existing_json and meta_key not in merged_answers:
+            merged_answers[meta_key] = existing_json[meta_key]
 
     attempt.total_score = total_score
-    attempt.answers_json = answers_dict
+    attempt.answers_json = merged_answers
     attempt.save(update_fields=['total_score', 'answers_json'])
 
     return total_score
+
+
+def count_correct_answers(package, answers_dict, essay_scores=None, questions=None) -> int:
+    """
+    Menghitung jumlah butir soal yang terjawab benar secara konsisten
+    di Rekap Nilai Siswa, Ekspor Excel, dan Arsip Riwayat Pengerjaan.
+    """
+    if not package:
+        return 0
+    if questions is None:
+        questions = Question.objects.filter(package=package).prefetch_related('options')
+    answers = answers_dict if isinstance(answers_dict, dict) else {}
+    e_scores = essay_scores if isinstance(essay_scores, dict) else {}
+
+    correct_count = 0
+    for q in questions:
+        ans = answers.get(str(q.id)) or answers.get(f"q_{q.order_number}")
+        if ans is None:
+            continue
+        if q.question_type == Question.QuestionTypeChoices.MULTIPLE_CHOICE:
+            correct_opt = next((o for o in q.options.all() if o.is_correct), None)
+            if correct_opt:
+                raw_str = str(ans).strip()
+                if raw_str == str(correct_opt.id) or raw_str.upper() == correct_opt.option_label.strip().upper():
+                    correct_count += 1
+        elif q.question_type == Question.QuestionTypeChoices.MULTIPLE_CHOICE_COMPLEX:
+            correct_labels = set(q.options.filter(is_correct=True).values_list('option_label', flat=True))
+            student_items = set(str(x).strip().upper() for x in ans) if isinstance(ans, list) else set()
+            if student_items and student_items == correct_labels:
+                correct_count += 1
+        elif q.question_type == Question.QuestionTypeChoices.SHORT_ANSWER:
+            extra = q.extra_data or {}
+            accepted = extra.get('exact_keys') or extra.get('accepted_answers') or extra.get('keys') or []
+            if isinstance(accepted, str):
+                accepted = [x.strip() for x in accepted.split('/') if x.strip()]
+            if any(str(ans).strip().lower() == str(acc).strip().lower() for acc in accepted):
+                correct_count += 1
+        elif q.question_type == Question.QuestionTypeChoices.TRUE_FALSE_MATRIX:
+            extra = q.extra_data or {}
+            rows = extra.get('rows', [])
+            if isinstance(ans, dict) and rows:
+                if sum(1 for i, r in enumerate(rows) if ans.get(str(i)) == bool(r.get('correct') or r.get('is_correct'))) == len(rows):
+                    correct_count += 1
+        elif q.question_type == Question.QuestionTypeChoices.MATCHING_PAIR:
+            extra = q.extra_data or {}
+            pairs = extra.get('pairs', [])
+            if isinstance(ans, dict) and pairs:
+                if sum(1 for p in pairs if str(ans.get(p.get('left'), '')).strip().lower() == str(p.get('right', '')).strip().lower()) == len(pairs):
+                    correct_count += 1
+        elif q.question_type == Question.QuestionTypeChoices.ESSAY:
+            e_info = e_scores.get(str(q.id), {})
+            if e_info.get('score', 0) > 0:
+                correct_count += 1
+    return correct_count
+
+
+def sync_attempt_history_snapshot(attempt, attempt_number=None):
+    """
+    Menyimpan atau memperbarui snapshot lengkap pengerjaan siswa ke StudentAttemptHistory.
+    Jika data lama memiliki jejak remidi legacy (_previous_score), pastikan Pengerjaan 1 & 2 ikut terarsip.
+    """
+    from apps.proctoring.models import StudentAttemptHistory
+    if not attempt or not attempt.session_id:
+        return None
+
+    answers = attempt.answers_json if isinstance(attempt.answers_json, dict) else {}
+    essay_scores = attempt.essay_scores if isinstance(attempt.essay_scores, dict) else {}
+
+    # Jika ada jejak remidi legacy (_previous_score) dan belum pernah diarsip sebagai Pengerjaan 1:
+    if '_previous_score' in answers and not StudentAttemptHistory.objects.filter(attempt=attempt, attempt_number=1).exists():
+        try:
+            prev_score_dec = Decimal(str(answers.get('_previous_score', 0)))
+        except Exception:
+            prev_score_dec = Decimal('0.00')
+        StudentAttemptHistory.objects.get_or_create(
+            attempt=attempt,
+            attempt_number=1,
+            defaults={
+                'session': attempt.session,
+                'student': attempt.student,
+                'status': 'SUBMITTED',
+                'answers_json': {},
+                'essay_scores': {},
+                'violation_count': 0,
+                'correct_count': 0,
+                'total_score': prev_score_dec,
+                'started_at': None,
+                'finished_at': None,
+            }
+        )
+
+    if attempt_number is None:
+        if '_attempt_number' in answers:
+            try:
+                attempt_number = max(1, int(answers['_attempt_number']))
+            except Exception:
+                attempt_number = None
+
+    if attempt_number is None:
+        max_hist = (
+            StudentAttemptHistory.objects.filter(attempt=attempt)
+            .order_by('-attempt_number')
+            .values_list('attempt_number', flat=True)
+            .first()
+        )
+        attempt_number = (max_hist + 1) if (max_hist and '_is_remedial' in answers and not StudentAttemptHistory.objects.filter(attempt=attempt, attempt_number=max_hist, finished_at=attempt.finished_at).exists()) else (max_hist or 1)
+        if '_previous_score' in answers and attempt_number == 1:
+            attempt_number = 2
+
+    # Pastikan _attempt_number tercatat di answers_json
+    if answers.get('_attempt_number') != attempt_number:
+        answers_copy = dict(answers)
+        answers_copy['_attempt_number'] = attempt_number
+        attempt.answers_json = answers_copy
+        attempt.save(update_fields=['answers_json'])
+
+    correct_cnt = count_correct_answers(attempt.session.package, answers, essay_scores)
+    score_val = attempt.total_score if attempt.total_score is not None else Decimal('0.00')
+    if '_remedial_score' in answers and '_previous_score' in answers and attempt_number >= 2:
+        try:
+            score_val = Decimal(str(answers['_remedial_score']))
+        except Exception:
+            pass
+
+    history, _ = StudentAttemptHistory.objects.update_or_create(
+        attempt=attempt,
+        attempt_number=attempt_number,
+        defaults={
+            'session': attempt.session,
+            'student': attempt.student,
+            'status': attempt.status,
+            'answers_json': dict(answers),
+            'essay_scores': dict(essay_scores),
+            'violation_count': attempt.violation_count or 0,
+            'correct_count': correct_cnt,
+            'total_score': score_val,
+            'started_at': attempt.started_at,
+            'finished_at': attempt.finished_at,
+        }
+    )
+    return history
 

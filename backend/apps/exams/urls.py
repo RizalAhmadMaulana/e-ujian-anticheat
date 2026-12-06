@@ -23,6 +23,7 @@ from .views import (
     ServeExamMediaFileView,
     ServeExamImageStreamView,
     OpenStudentRemedialView,
+    OpenBulkRemedialView,
 )
 
 urlpatterns = [
@@ -65,6 +66,7 @@ urlpatterns = [
     path('sessions/<uuid:session_id>/student-results/', SessionStudentResultsView.as_view(), name='session_student_results'),
     path('sessions/<uuid:session_id>/export-results-excel/', ExportSessionResultsExcelView.as_view(), name='session_export_results_excel'),
     path('sessions/<uuid:session_id>/students/<uuid:student_id>/open-remedial/', OpenStudentRemedialView.as_view(), name='session_open_student_remedial'),
+    path('sessions/<uuid:session_id>/open-remedial-bulk/', OpenBulkRemedialView.as_view(), name='session_open_remedial_bulk'),
     path('attempts/<uuid:attempt_id>/breakdown/', StudentAttemptDetailBreakdownView.as_view(), name='attempt_detail_breakdown'),
 ]
 

@@ -36,7 +36,8 @@ import {
   getSessionStudentResultsApi, 
   getStudentAttemptBreakdownApi,
   downloadSessionResultsExcelApi,
-  openStudentRemedialApi
+  openStudentRemedialApi,
+  openBulkRemedialApi
 } from '../../api/examApi';
 import { getClassroomsApi } from '../../api/authApi';
 import MathText from '../../components/common/MathText';
@@ -72,7 +73,10 @@ export default function StudentResults() {
 
   // Student Remedial Modal State
   const [remedialStudent, setRemedialStudent] = useState(null);
+  const [remedialModalMode, setRemedialModalMode] = useState('open'); // 'open' | 'close'
   const [isOpeningRemedial, setIsOpeningRemedial] = useState(false);
+  const [isBulkRemedialModalOpen, setIsBulkRemedialModalOpen] = useState(false);
+  const [isOpeningBulkRemedial, setIsOpeningBulkRemedial] = useState(false);
   const [remedialFeedback, setRemedialFeedback] = useState(null);
 
   // 1. Inisialisasi Filter Data (Paket, Kelas, dan Sesi)
@@ -176,14 +180,22 @@ export default function StudentResults() {
     }
   }, [selectedSessionId, selectedClassId, fetchSessionResults]);
 
-  // 4. Fetch Rincian Lembar Jawaban Siswa (Breakdown Modal)
-  const handleOpenBreakdownModal = async (student) => {
-    if (!student.attempt_id) return;
-    setSelectedAttempt(student);
+  // 4. Fetch Rincian Lembar Jawaban Siswa (Breakdown Modal per Pengerjaan)
+  const handleOpenBreakdownModal = async (student, attemptRow = null) => {
+    const targetAttemptId = attemptRow?.attempt_id || student.attempt_id;
+    if (!targetAttemptId) return;
+    setSelectedAttempt({
+      ...student,
+      attempt_number: attemptRow?.attempt_number || 1,
+    });
     setIsLoadingBreakdown(true);
     setBreakdownFilter('ALL');
     try {
-      const data = await getStudentAttemptBreakdownApi(student.attempt_id);
+      const data = await getStudentAttemptBreakdownApi(
+        targetAttemptId,
+        attemptRow?.history_id || null,
+        attemptRow?.attempt_number || null
+      );
       setBreakdownData(data);
     } catch (err) {
       console.error('Gagal memuat rincian lembar jawaban:', err);
@@ -198,9 +210,10 @@ export default function StudentResults() {
     setBreakdownData(null);
   };
 
-  // 4b. Handler Buka Akses Remidi Siswa
-  const handleOpenRemedialModal = (student) => {
+  // 4b. Handler Buka / Batal Akses Remidi Siswa (Satuan)
+  const handleOpenRemedialModal = (student, mode = 'open') => {
     setRemedialStudent(student);
+    setRemedialModalMode(mode);
   };
 
   const handleCloseRemedialModal = () => {
@@ -211,18 +224,39 @@ export default function StudentResults() {
     if (!remedialStudent || !selectedSessionId) return;
     setIsOpeningRemedial(true);
     try {
-      const res = await openStudentRemedialApi(selectedSessionId, remedialStudent.student_id, 'open');
+      const res = await openStudentRemedialApi(selectedSessionId, remedialStudent.student_id, remedialModalMode);
       setRemedialFeedback({
         type: 'success',
-        message: res.message || `Akses remidi untuk ${remedialStudent.student_name} berhasil dibuka.`
+        message: res.message || `Status remidi untuk ${remedialStudent.student_name} berhasil diperbarui.`
       });
       handleCloseRemedialModal();
       await fetchSessionResults(selectedSessionId, selectedClassId);
     } catch (err) {
-      console.error('Gagal membuka akses remidi:', err);
-      alert(err.response?.data?.error || 'Gagal membuka akses remidi siswa. Silakan coba lagi.');
+      console.error('Gagal memproses akses remidi:', err);
+      alert(err.response?.data?.error || 'Gagal memproses akses remidi siswa. Silakan coba lagi.');
     } finally {
       setIsOpeningRemedial(false);
+    }
+  };
+
+  // 4c. Handler Buka Semua Remidi Serentak (Hanya Siswa yang Sudah Selesai Pengerjaan 1 / Terakhir)
+  const handleConfirmBulkRemedial = async () => {
+    if (!selectedSessionId) return;
+    setIsOpeningBulkRemedial(true);
+    try {
+      const classroomParam = selectedClassId !== 'ALL' ? (selectedClassObj?.id || selectedClassObj?.name || selectedClassId) : null;
+      const res = await openBulkRemedialApi(selectedSessionId, classroomParam, 'open');
+      setRemedialFeedback({
+        type: 'success',
+        message: res.message || 'Berhasil membuka remidi serentak bagi siswa yang sudah selesai.'
+      });
+      setIsBulkRemedialModalOpen(false);
+      await fetchSessionResults(selectedSessionId, selectedClassId);
+    } catch (err) {
+      console.error('Gagal membuka remidi massal:', err);
+      alert(err.response?.data?.error || 'Gagal membuka remidi massal. Silakan coba lagi.');
+    } finally {
+      setIsOpeningBulkRemedial(false);
     }
   };
 
@@ -245,31 +279,50 @@ export default function StudentResults() {
     });
   }, [sessionResults, selectedClassId, selectedClassObj]);
 
-  // 6. Hitung Statistik Nilai Khusus Kelas Terpilih
+  // 6. Hitung Statistik Nilai Khusus Kelas Terpilih (berdasarkan pengerjaan terbaru per siswa)
   const classStats = useMemo(() => {
     const total = classStudents.length;
     const isStudentSubmitted = (s) => (
-      s.status === 'SUBMITTED' ||
-      s.is_remedial_allowed ||
-      Boolean(s.finished_at)
+      s.has_submitted_any !== undefined
+        ? Boolean(s.has_submitted_any)
+        : (s.status === 'SUBMITTED' || s.is_remedial_allowed || Boolean(s.finished_at))
     );
+    const isStudentWorking = (s) => (
+      s.is_working_any !== undefined
+        ? Boolean(s.is_working_any)
+        : (!isStudentSubmitted(s) && s.status !== 'NOT_STARTED')
+    );
+
     const submitted = classStudents.filter(isStudentSubmitted);
     const submittedCount = submitted.length;
-    const inProgressCount = classStudents.filter((s) => !isStudentSubmitted(s) && s.status !== 'NOT_STARTED').length;
+    const inProgressCount = classStudents.filter(isStudentWorking).length;
+    const eligibleBulkRemedialCount = classStudents.filter((s) => Boolean(s.can_open_remedial)).length;
 
     let average = '-';
     let highest = 0;
     let lowest = 0;
 
     if (submittedCount > 0) {
-      // Siswa yang belum dinilai esainya dikecualikan dari kalkulasi rerata/tertinggi/terendah
-      const gradedStudents = submitted.filter((s) => !s.has_ungraded_essay);
-      if (gradedStudents.length > 0) {
-        const scores = gradedStudents.map((s) => Number(s.final_score !== undefined ? s.final_score : (s.total_score !== null && s.total_score !== undefined ? s.total_score : s.previous_score)) || 0);
-        const sum = scores.reduce((a, b) => a + b, 0);
-        average = Math.round((sum / gradedStudents.length) * 10) / 10;
-        highest = Math.max(...scores);
-        lowest = Math.min(...scores);
+      const latestScores = [];
+      for (const s of submitted) {
+        if (Array.isArray(s.attempts) && s.attempts.length > 0) {
+          const submittedAttempts = s.attempts.filter(
+            (a) => a.status === 'SUBMITTED' && !a.has_ungraded_essay && a.total_score !== null && a.total_score !== undefined
+          );
+          if (submittedAttempts.length > 0) {
+            const latest = submittedAttempts[submittedAttempts.length - 1];
+            latestScores.push(Number(latest.total_score) || 0);
+          }
+        } else if (!s.has_ungraded_essay && s.total_score !== null && s.total_score !== undefined) {
+          latestScores.push(Number(s.total_score) || 0);
+        }
+      }
+
+      if (latestScores.length > 0) {
+        const sum = latestScores.reduce((a, b) => a + b, 0);
+        average = Math.round((sum / latestScores.length) * 10) / 10;
+        highest = Math.max(...latestScores);
+        lowest = Math.min(...latestScores);
       }
     }
 
@@ -277,6 +330,7 @@ export default function StudentResults() {
       total,
       submittedCount,
       inProgressCount,
+      eligibleBulkRemedialCount,
       average,
       highest,
       lowest,
@@ -289,14 +343,18 @@ export default function StudentResults() {
 
     return classStudents.filter((st) => {
       const isStudentSubmitted = (
-        st.status === 'SUBMITTED' ||
-        st.is_remedial_allowed ||
-        Boolean(st.finished_at)
+        st.has_submitted_any !== undefined
+          ? Boolean(st.has_submitted_any)
+          : (st.status === 'SUBMITTED' || st.is_remedial_allowed || Boolean(st.finished_at))
+      );
+      const isStudentWorking = (
+        st.is_working_any !== undefined
+          ? Boolean(st.is_working_any)
+          : (!isStudentSubmitted && st.status !== 'NOT_STARTED')
       );
 
-      // Filter Status Tab (Siswa dengan hak remidi terbuka atau sudah selesai tampil di tab Selesai)
       if (statusTab === 'SUBMITTED' && !isStudentSubmitted) return false;
-      if (statusTab === 'IN_PROGRESS' && (isStudentSubmitted || st.status === 'NOT_STARTED')) return false;
+      if (statusTab === 'IN_PROGRESS' && !isStudentWorking) return false;
 
       // Filter Pencarian Teks
       if (searchQuery.trim()) {
@@ -614,9 +672,9 @@ export default function StudentResults() {
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             {/* Search Box */}
-            <div className="relative w-full sm:w-64">
+            <div className="relative w-full sm:w-56">
               <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
@@ -633,11 +691,28 @@ export default function StudentResults() {
               onClick={handleDownloadExcel}
               disabled={isExportingExcel || !selectedSessionId}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white text-xs font-semibold transition shadow-2xs active:scale-[0.98] shrink-0 cursor-pointer disabled:cursor-not-allowed"
-              title="Unduh seluruh rekapitulasi nilai dan rincian jawaban siswa ke format Excel (.xlsx)"
+              title="Unduh seluruh rekapitulasi nilai multi-sheet (Pengerjaan 1, 2, dst.) ke format Excel (.xlsx)"
             >
               <FileSpreadsheet className={`w-3.5 h-3.5 ${isExportingExcel ? 'animate-bounce' : ''}`} />
               <span className="hidden sm:inline">{isExportingExcel ? 'Menyiapkan...' : 'Download Excel'}</span>
               <span className="sm:hidden">Excel</span>
+            </button>
+
+            {/* Tombol Buka Semua Remidi Serentak Sesuai Filter */}
+            <button
+              type="button"
+              onClick={() => setIsBulkRemedialModalOpen(true)}
+              disabled={!selectedSessionId || classStats.eligibleBulkRemedialCount === 0 || isOpeningBulkRemedial}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:bg-amber-200 text-white text-xs font-semibold transition shadow-2xs active:scale-[0.98] shrink-0 cursor-pointer disabled:cursor-not-allowed"
+              title="Buka akses remidi serentak bagi seluruh siswa yang sudah selesai sesuai filter kelas & sesi aktif"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${isOpeningBulkRemedial ? 'animate-spin' : ''}`} />
+              <span>Buka Semua Remidi</span>
+              {classStats.eligibleBulkRemedialCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-white/25 text-[10px] font-mono font-bold">
+                  {classStats.eligibleBulkRemedialCount}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -719,6 +794,7 @@ export default function StudentResults() {
                   <th className="py-3 px-3">NISN</th>
                   <th className="py-3 px-4">Nama Siswa</th>
                   <th className="py-3 px-3">Kelas</th>
+                  <th className="py-3 px-3 text-center">Pengerjaan</th>
                   <th className="py-3 px-3 text-center">Waktu Selesai</th>
                   <th className="py-3 px-3">Durasi</th>
                   <th className="py-3 px-3 text-center">Jawaban Benar</th>
@@ -729,161 +805,256 @@ export default function StudentResults() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100">
-                {filteredStudents.map((st, idx) => (
-                  <tr key={st.student_id || idx} className="hover:bg-zinc-50/80 transition">
-                    <td className="py-3 px-3 text-center font-mono text-zinc-400">
-                      {idx + 1}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-zinc-600">
-                      {st.nisn || '-'}
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-7 h-7 rounded-full bg-zinc-100 border border-zinc-200 text-zinc-700 flex items-center justify-center font-bold text-[11px] shrink-0">
-                          {st.student_name ? st.student_name.charAt(0).toUpperCase() : 'S'}
-                        </div>
-                        <div className="font-semibold text-zinc-900">
-                          {st.student_name}
-                        </div>
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-zinc-600 font-medium">
-                      {st.classroom_name || '-'}
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      {st.finished_at ? (
-                        <div className="flex flex-col items-center leading-tight">
-                          <span className="font-mono text-zinc-800 text-[11px] font-semibold whitespace-nowrap">
-                            {st.finished_date && st.finished_date !== '-' 
-                              ? st.finished_date 
-                              : new Date(st.finished_at).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
-                          </span>
-                          <span className="font-mono text-zinc-500 text-[10px] whitespace-nowrap">
-                            {st.finished_time && st.finished_time !== '-'
-                              ? `${st.finished_time} WIB`
-                              : `${new Date(st.finished_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB`}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-zinc-400 font-mono text-xs">-</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 text-zinc-500 font-mono text-[11px]">
-                      {formatDuration(st.started_at, st.finished_at)}
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      <span className="inline-flex items-center gap-1 font-mono font-semibold text-zinc-700">
-                        <span className="text-emerald-600 font-bold">{st.correct_count ?? 0}</span>
-                        <span className="text-zinc-400">/</span>
-                        <span>{st.total_questions ?? sessionResults.total_questions ?? 0}</span>
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      {st.violation_count > 0 ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-600 border border-rose-200">
-                          <ShieldAlert className="w-3 h-3" />
-                          <span>{st.violation_count} Pelanggaran</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-600 border border-emerald-200">
-                          <ShieldCheck className="w-3 h-3" />
-                          <span>0 Bersih</span>
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      {st.is_remedial_allowed ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300 shadow-2xs">
-                          <RotateCcw className="w-3 h-3 text-amber-600" />
-                          <span>Remidi Terbuka</span>
-                        </span>
-                      ) : (st.status === 'SUBMITTED' || Boolean(st.finished_at)) ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          <CheckCircle className="w-3 h-3 text-emerald-500" />
-                          <span>Selesai</span>
-                        </span>
-                      ) : st.status === 'LOCKED_VIOLATION' ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
-                          <AlertTriangle className="w-3 h-3 text-rose-500" />
-                          <span>Terkunci</span>
-                        </span>
-                      ) : st.status === 'NOT_STARTED' ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-zinc-100 text-zinc-600 border border-zinc-200">
-                          <Clock className="w-3 h-3 text-zinc-400" />
-                          <span>Belum Masuk</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
-                          <Clock className="w-3 h-3 text-blue-500" />
-                          <span>Mengerjakan</span>
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      {st.has_ungraded_essay ? (
-                        <div className="flex flex-col items-center gap-1">
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-300 font-semibold text-xs shadow-2xs">
-                            <Clock className="w-3.5 h-3.5 text-amber-600" />
-                            <span>Belum Dinilai</span>
-                          </span>
-                          <span className="text-[10px] text-zinc-400 font-medium">
-                            {st.essay_graded_count !== undefined ? `${st.essay_graded_count}/${st.total_essay_questions || 0} Esai Dinilai` : 'Menunggu Koreksi'}
-                          </span>
-                        </div>
-                      ) : st.total_score !== null && st.total_score !== undefined && st.status !== 'NOT_STARTED' ? (
-                        <div className="flex flex-col items-center gap-1">
-                          <div className="inline-flex items-baseline gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 text-white font-mono font-bold text-xs shadow-2xs">
-                            <span className="text-sm font-black text-emerald-400">{st.total_score}</span>
-                            <span className="text-[10px] text-zinc-400">/ 100</span>
-                          </div>
-                          {st.previous_score !== null && st.previous_score !== undefined && (
-                            <span 
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200" 
-                              title={`Nilai Awal: ${st.previous_score}${st.remedial_score !== null && st.remedial_score !== undefined ? `, Nilai Remidi: ${st.remedial_score}` : ''} (Sistem Otomatis Mengambil Nilai Tertinggi)`}
+                {filteredStudents.map((st, idx) => {
+                  const attemptsList = Array.isArray(st.attempts) && st.attempts.length > 0
+                    ? st.attempts
+                    : [
+                        {
+                          attempt_number: 1,
+                          attempt_id: st.attempt_id,
+                          history_id: null,
+                          status: st.status,
+                          status_label: st.status_label,
+                          total_score: st.total_score,
+                          correct_count: st.correct_count,
+                          total_questions: st.total_questions,
+                          has_ungraded_essay: st.has_ungraded_essay,
+                          essay_graded_count: st.essay_graded_count,
+                          total_essay_questions: st.total_essay_questions,
+                          violation_count: st.violation_count,
+                          is_remedial_allowed: st.is_remedial_allowed,
+                          started_at: st.started_at,
+                          finished_at: st.finished_at,
+                          finished_date: st.finished_date,
+                          finished_time: st.finished_time,
+                        },
+                      ];
+
+                  return attemptsList.map((attRow, aIdx) => {
+                    const isFirstRow = aIdx === 0;
+                    const isLastRow = aIdx === attemptsList.length - 1;
+                    const attNum = attRow.attempt_number || aIdx + 1;
+                    const rowStatus = attRow.status;
+                    const canInspectRow = Boolean(
+                      (attRow.attempt_id || attRow.history_id) &&
+                      rowStatus !== 'NOT_STARTED' &&
+                      rowStatus !== 'REMEDIAL_WAITING'
+                    );
+
+                    return (
+                      <tr
+                        key={`${st.student_id || idx}-att-${attNum}`}
+                        className={`hover:bg-zinc-50/80 transition ${
+                          aIdx > 0 ? 'bg-amber-50/15' : ''
+                        } ${!isLastRow ? 'border-b border-dashed border-zinc-200' : ''}`}
+                      >
+                        {isFirstRow && (
+                          <>
+                            <td
+                              rowSpan={attemptsList.length}
+                              className="py-3 px-3 text-center font-mono text-zinc-400 align-top border-r border-zinc-100/80"
                             >
-                              <RotateCcw className="w-2.5 h-2.5 text-amber-600" />
-                              <span>Awal: {st.previous_score}</span>
+                              {idx + 1}
+                            </td>
+                            <td
+                              rowSpan={attemptsList.length}
+                              className="py-3 px-3 font-mono text-zinc-600 align-top"
+                            >
+                              {st.nisn || '-'}
+                            </td>
+                            <td
+                              rowSpan={attemptsList.length}
+                              className="py-3 px-4 align-top"
+                            >
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-7 h-7 rounded-full bg-zinc-100 border border-zinc-200 text-zinc-700 flex items-center justify-center font-bold text-[11px] shrink-0">
+                                  {st.student_name ? st.student_name.charAt(0).toUpperCase() : 'S'}
+                                </div>
+                                <div className="font-semibold text-zinc-900">
+                                  {st.student_name}
+                                </div>
+                              </div>
+                            </td>
+                            <td
+                              rowSpan={attemptsList.length}
+                              className="py-3 px-3 text-zinc-600 font-medium align-top border-r border-zinc-100/80"
+                            >
+                              {st.classroom_name || '-'}
+                            </td>
+                          </>
+                        )}
+
+                        {/* Kolom Pengerjaan Ke- */}
+                        <td className="py-3 px-3 text-center">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold font-mono border ${
+                              attNum >= 2
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-zinc-100 text-zinc-700 border-zinc-200'
+                            }`}
+                          >
+                            Pengerjaan {attNum}
+                          </span>
+                        </td>
+
+                        {/* Waktu Selesai */}
+                        <td className="py-3 px-3 text-center">
+                          {attRow.finished_at ? (
+                            <div className="flex flex-col items-center leading-tight">
+                              <span className="font-mono text-zinc-800 text-[11px] font-semibold whitespace-nowrap">
+                                {attRow.finished_date && attRow.finished_date !== '-'
+                                  ? attRow.finished_date
+                                  : new Date(attRow.finished_at).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
+                              </span>
+                              <span className="font-mono text-zinc-500 text-[10px] whitespace-nowrap">
+                                {attRow.finished_time && attRow.finished_time !== '-'
+                                  ? `${attRow.finished_time} WIB`
+                                  : `${new Date(attRow.finished_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB`}
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-zinc-400 font-mono text-xs">-</span>
+                          )}
+                        </td>
+
+                        {/* Durasi */}
+                        <td className="py-3 px-3 text-zinc-500 font-mono text-[11px]">
+                          {formatDuration(attRow.started_at, attRow.finished_at)}
+                        </td>
+
+                        {/* Jawaban Benar */}
+                        <td className="py-3 px-3 text-center">
+                          {rowStatus === 'SUBMITTED' ? (
+                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-zinc-700">
+                              <span className="text-emerald-600 font-bold">{attRow.correct_count ?? 0}</span>
+                              <span className="text-zinc-400">/</span>
+                              <span>{attRow.total_questions ?? sessionResults.total_questions ?? 0}</span>
+                            </span>
+                          ) : (
+                            <span className="text-zinc-400 font-mono">-</span>
+                          )}
+                        </td>
+
+                        {/* Sensor Anti-Cheat */}
+                        <td className="py-3 px-3 text-center">
+                          {rowStatus === 'NOT_STARTED' || rowStatus === 'REMEDIAL_WAITING' ? (
+                            <span className="text-zinc-400 font-mono">-</span>
+                          ) : attRow.violation_count > 0 ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-600 border border-rose-200">
+                              <ShieldAlert className="w-3 h-3" />
+                              <span>{attRow.violation_count} Pelanggaran</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-600 border border-emerald-200">
+                              <ShieldCheck className="w-3 h-3" />
+                              <span>0 Bersih</span>
                             </span>
                           )}
-                        </div>
-                      ) : (
-                        <span className="text-zinc-400 font-mono">-</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      <div className="flex items-center justify-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenBreakdownModal(st)}
-                          disabled={!st.attempt_id || st.status === 'NOT_STARTED'}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-emerald-50 border border-zinc-200 hover:border-emerald-300 text-zinc-700 hover:text-emerald-700 font-semibold text-xs transition shadow-2xs active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                          title={st.status === 'NOT_STARTED' ? 'Siswa belum memulai ujian' : 'Lihat Rincian Analisis Jawaban Siswa per Butir Soal'}
-                        >
-                          <Eye className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>Lihat Jawaban</span>
-                        </button>
+                        </td>
 
-                        {/* Tombol Buka Remidi */}
-                        {st.status !== 'NOT_STARTED' && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenRemedialModal(st)}
-                            disabled={isOpeningRemedial}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-semibold text-xs transition shadow-2xs active:scale-[0.98] cursor-pointer ${
-                              st.is_remedial_allowed
-                                ? 'bg-amber-500 hover:bg-amber-600 text-white border border-amber-600 shadow-amber-500/20'
-                                : 'bg-white hover:bg-amber-50 border border-amber-200 hover:border-amber-300 text-amber-700'
-                            }`}
-                            title="Buka akses remidi untuk siswa ini (nilai awal disimpan & sistem otomatis mencatat nilai tertinggi)"
-                          >
-                            <RotateCcw className={`w-3.5 h-3.5 ${st.is_remedial_allowed ? 'animate-spin' : 'text-amber-600'}`} />
-                            <span>{st.is_remedial_allowed ? 'Remidi Aktif' : 'Buka Remidi'}</span>
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                        {/* Status */}
+                        <td className="py-3 px-3 text-center">
+                          {rowStatus === 'REMEDIAL_WAITING' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300 shadow-2xs whitespace-nowrap">
+                              <Clock className="w-3 h-3 text-amber-600" />
+                              <span>Menunggu Siswa</span>
+                            </span>
+                          ) : rowStatus === 'SUBMITTED' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              <CheckCircle className="w-3 h-3 text-emerald-500" />
+                              <span>Selesai</span>
+                            </span>
+                          ) : rowStatus === 'LOCKED_VIOLATION' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                              <AlertTriangle className="w-3 h-3 text-rose-500" />
+                              <span>Terkunci</span>
+                            </span>
+                          ) : rowStatus === 'NOT_STARTED' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-zinc-100 text-zinc-600 border border-zinc-200">
+                              <Clock className="w-3 h-3 text-zinc-400" />
+                              <span>Belum Masuk</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                              <Clock className="w-3 h-3 text-blue-500" />
+                              <span>Mengerjakan</span>
+                            </span>
+                          )}
+                        </td>
+
+                        {/* Nilai Akhir */}
+                        <td className="py-3 px-4 text-center">
+                          {attRow.has_ungraded_essay ? (
+                            <div className="flex flex-col items-center gap-1">
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-300 font-semibold text-xs shadow-2xs">
+                                <Clock className="w-3.5 h-3.5 text-amber-600" />
+                                <span>Belum Dinilai</span>
+                              </span>
+                              <span className="text-[10px] text-zinc-400 font-medium">
+                                {attRow.essay_graded_count !== undefined ? `${attRow.essay_graded_count}/${attRow.total_essay_questions || 0} Esai Dinilai` : 'Menunggu Koreksi'}
+                              </span>
+                            </div>
+                          ) : attRow.total_score !== null && attRow.total_score !== undefined && rowStatus === 'SUBMITTED' ? (
+                            <div className="inline-flex items-baseline gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 text-white font-mono font-bold text-xs shadow-2xs">
+                              <span className="text-sm font-black text-emerald-400">{attRow.total_score}</span>
+                              <span className="text-[10px] text-zinc-400">/ 100</span>
+                            </div>
+                          ) : (
+                            <span className="text-zinc-400 font-mono">-</span>
+                          )}
+                        </td>
+
+                        {/* Aksi */}
+                        <td className="py-3 px-4 text-center">
+                          <div className="flex items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenBreakdownModal(st, attRow)}
+                              disabled={!canInspectRow}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-emerald-50 border border-zinc-200 hover:border-emerald-300 text-zinc-700 hover:text-emerald-700 font-semibold text-xs transition shadow-2xs active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                              title={
+                                canInspectRow
+                                  ? `Lihat Rincian Lembar Jawaban Pengerjaan ${attNum}`
+                                  : rowStatus === 'REMEDIAL_WAITING'
+                                    ? 'Menunggu siswa mengerjakan remidi'
+                                    : 'Siswa belum memulai ujian'
+                              }
+                            >
+                              <Eye className="w-3.5 h-3.5 text-emerald-600" />
+                              <span>Lihat Jawaban</span>
+                            </button>
+
+                            {isLastRow && st.has_submitted_any && (
+                              st.is_remedial_allowed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenRemedialModal(st, 'close')}
+                                  disabled={isOpeningRemedial}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-semibold text-xs transition shadow-2xs active:scale-[0.98] cursor-pointer bg-amber-500 hover:bg-rose-600 text-white border border-amber-600 hover:border-rose-600 whitespace-nowrap"
+                                  title="Klik untuk membatalkan akses remidi (data pengerjaan sebelumnya tetap tersimpan aman)"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  <span>Batal Remidi</span>
+                                </button>
+                              ) : st.can_open_remedial ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenRemedialModal(st, 'open')}
+                                  disabled={isOpeningRemedial}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-semibold text-xs transition shadow-2xs active:scale-[0.98] cursor-pointer bg-white hover:bg-amber-50 border border-amber-200 hover:border-amber-300 text-amber-700 whitespace-nowrap"
+                                  title="Buka akses pengerjaan remidi berikutnya untuk siswa ini"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5 text-amber-600" />
+                                  <span>Buka Remidi</span>
+                                </button>
+                              ) : null
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  });
+                })}
               </tbody>
             </table>
           )}
@@ -903,8 +1074,11 @@ export default function StudentResults() {
                   <FileText className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base sm:text-lg font-bold text-zinc-900">
-                    Lembar Jawaban: {selectedAttempt.student_name}
+                  <h3 className="text-base sm:text-lg font-bold text-zinc-900 flex items-center gap-2 flex-wrap">
+                    <span>Lembar Jawaban: {selectedAttempt.student_name}</span>
+                    <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[11px] font-mono font-bold border border-amber-200">
+                      Pengerjaan {breakdownData?.attempt_number || selectedAttempt.attempt_number || 1}
+                    </span>
                   </h3>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 mt-0.5 font-medium">
                     <span>NISN: <strong>{selectedAttempt.nisn}</strong></span>
@@ -1223,23 +1397,31 @@ export default function StudentResults() {
       )}
 
       {/* ======================================================== */}
-      {/* 6. MODAL KONFIRMASI BUKA REMIDI SISWA                   */}
+      {/* 6. MODAL KONFIRMASI BUKA / BATAL REMIDI SISWA (SATUAN)   */}
       {/* ======================================================== */}
       {remedialStudent && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-zinc-200 overflow-hidden">
             {/* Header */}
-            <div className="px-6 py-4 border-b border-zinc-100 bg-amber-50/50 flex items-center justify-between">
+            <div className={`px-6 py-4 border-b border-zinc-100 flex items-center justify-between ${
+              remedialModalMode === 'close' ? 'bg-rose-50/50' : 'bg-amber-50/50'
+            }`}>
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-600 font-bold shrink-0">
-                  <RotateCcw className="w-5 h-5 text-amber-600" />
+                <div className={`w-10 h-10 rounded-xl border flex items-center justify-center font-bold shrink-0 ${
+                  remedialModalMode === 'close'
+                    ? 'bg-rose-500/10 border-rose-500/20 text-rose-600'
+                    : 'bg-amber-500/10 border-amber-500/20 text-amber-600'
+                }`}>
+                  <RotateCcw className="w-5 h-5" />
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-zinc-900">
-                    Buka Akses Remidi Siswa
+                    {remedialModalMode === 'close' ? 'Batalkan Akses Remidi Siswa' : 'Buka Akses Remidi Siswa'}
                   </h3>
                   <p className="text-xs text-zinc-500">
-                    Konfirmasi pembukaan sesi remedial mandiri
+                    {remedialModalMode === 'close'
+                      ? 'Cabut izin remidi sebelum siswa mengerjakan ulang'
+                      : 'Konfirmasi pembukaan pengerjaan remidi siswa'}
                   </p>
                 </div>
               </div>
@@ -1255,12 +1437,11 @@ export default function StudentResults() {
 
             {/* Body */}
             <div className="p-6 space-y-4 text-xs">
-              {/* Card Siswa */}
               <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200/80 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-zinc-900 text-sm">{remedialStudent.student_name}</span>
                   <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-800">
-                    Nilai Awal: {remedialStudent.total_score ?? remedialStudent.previous_score ?? 0}
+                    Nilai Terakhir: {remedialStudent.total_score ?? 0}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-zinc-500 font-mono text-[11px]">
@@ -1270,24 +1451,29 @@ export default function StudentResults() {
                 </div>
               </div>
 
-              {/* Ketentuan Remidi */}
-              <div className="space-y-2">
-                <div className="font-semibold text-zinc-800 flex items-center gap-1.5 text-xs">
-                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>Ketentuan Otomatisasi Sistem Remidi:</span>
+              {remedialModalMode === 'close' ? (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 leading-relaxed text-[11px]">
+                  Izin remidi akan ditutup kembali. <b>Data nilai dan lembar jawaban Pengerjaan 1 tetap tersimpan utuh dan aman di sistem.</b>
                 </div>
-                <ul className="space-y-2 text-zinc-600 pl-5 list-disc leading-relaxed text-[11px]">
-                  <li>
-                    Siswa diizinkan masuk dan mengerjakan kembali lembar asesmen ini melalui ExamBrowser.
-                  </li>
-                  <li>
-                    <strong className="text-emerald-700">Pembersihan Pelanggaran:</strong> Seluruh catatan pelanggaran sensor siswa pada sesi ini di-reset menjadi <strong>0 Bersih</strong> dan disinkronkan ke E-Jurnal Guru.
-                  </li>
-                  <li>
-                    <strong className="text-amber-700">Prinsip Nilai Tertinggi:</strong> Sistem menyimpan nilai awal siswa (<strong>{remedialStudent.total_score ?? remedialStudent.previous_score ?? 0}</strong>). Jika perolehan nilai remidi lebih rendah dari nilai awal, sistem secara otomatis <strong>tetap mengambil dan mencatat nilai yang paling tinggi</strong>.
-                  </li>
-                </ul>
-              </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="font-semibold text-zinc-800 flex items-center gap-1.5 text-xs">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Ketentuan Sistem Remidi Multi-Pengerjaan:</span>
+                  </div>
+                  <ul className="space-y-2 text-zinc-600 pl-5 list-disc leading-relaxed text-[11px]">
+                    <li>
+                      Siswa diizinkan masuk kembali untuk mengerjakan <strong>Pengerjaan ke-{(remedialStudent.attempt_count || 1) + 1}</strong>. Sebelum siswa mulai, status baris barunya akan tampil sebagai <strong>Menunggu Siswa</strong>.
+                    </li>
+                    <li>
+                      <strong className="text-emerald-700">Riwayat Nilai Transparan:</strong> Data dan nilai pengerjaan sebelumnya (<strong>{remedialStudent.total_score ?? 0}</strong>) tetap diarsipkan utuh pada barisnya sendiri.
+                    </li>
+                    <li>
+                      <strong className="text-amber-700">Mencatat Seluruh Nilai:</strong> Setiap pengerjaan mencatat nilai murninya masing-masing (tidak ditimpa nilai tertinggi) sehingga guru bebas menentukan nilai mana yang dipakai.
+                    </li>
+                  </ul>
+                </div>
+              )}
             </div>
 
             {/* Footer Buttons */}
@@ -1298,23 +1484,118 @@ export default function StudentResults() {
                 disabled={isOpeningRemedial}
                 className="px-4 py-2 rounded-xl border border-zinc-300 text-zinc-700 font-semibold text-xs hover:bg-white transition cursor-pointer"
               >
-                Batal
+                Tutup
               </button>
               <button
                 type="button"
                 onClick={handleConfirmOpenRemedial}
                 disabled={isOpeningRemedial}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs shadow-2xs transition cursor-pointer disabled:opacity-60"
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white font-semibold text-xs shadow-2xs transition cursor-pointer disabled:opacity-60 ${
+                  remedialModalMode === 'close' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-amber-600 hover:bg-amber-700'
+                }`}
               >
                 {isOpeningRemedial ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Membuka Remidi...</span>
+                    <span>Memproses...</span>
                   </>
                 ) : (
                   <>
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Ya, Buka Remidi</span>
+                    <span>{remedialModalMode === 'close' ? 'Ya, Batalkan Remidi' : 'Ya, Buka Remidi'}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* 7. MODAL KONFIRMASI BUKA SEMUA REMIDI SERENTAK (BULK)    */}
+      {/* ======================================================== */}
+      {isBulkRemedialModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-zinc-200 overflow-hidden">
+            <div className="px-6 py-4 border-b border-zinc-100 bg-amber-50/60 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/25 flex items-center justify-center text-amber-600 shrink-0">
+                  <RotateCcw className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-zinc-900">
+                    Buka Semua Remidi Serentak
+                  </h3>
+                  <p className="text-xs text-zinc-500">
+                    Pembukaan remidi massal sesuai filter aktif
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsBulkRemedialModalOpen(false)}
+                disabled={isOpeningBulkRemedial}
+                className="w-8 h-8 rounded-lg hover:bg-zinc-100 text-zinc-400 hover:text-zinc-700 flex items-center justify-center transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 text-xs">
+              <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-500 font-medium">Sesi Ujian:</span>
+                  <span className="font-bold text-zinc-900">{currentSessionObj?.title || '-'}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-500 font-medium">Filter Kelas / Rombel:</span>
+                  <span className="font-bold text-zinc-900">{selectedClassObj?.name || 'Semua Kelas'}</span>
+                </div>
+                <div className="flex items-center justify-between pt-1.5 border-t border-zinc-200">
+                  <span className="text-zinc-700 font-semibold">Siswa Memenuhi Syarat (Selesai):</span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 font-mono font-bold">
+                    {classStats.eligibleBulkRemedialCount} Siswa
+                  </span>
+                </div>
+              </div>
+
+              <ul className="space-y-2 text-zinc-600 pl-5 list-disc leading-relaxed text-[11px]">
+                <li>
+                  Hanya siswa yang berstatus <strong>Selesai</strong> pada filter kelas & sesi ini yang akan dibukakan akses remidi secara serentak.
+                </li>
+                <li>
+                  Siswa yang <strong>Belum Selesai</strong> atau <strong>Belum Masuk</strong> tidak ikut dibuka — harus menyelesaikan Pengerjaan 1 terlebih dahulu.
+                </li>
+                <li>
+                  Seluruh data dan nilai Pengerjaan 1 tetap diarsipkan aman dan tampil terpisah dengan Pengerjaan 2 di tabel & Excel multi-sheet.
+                </li>
+              </ul>
+            </div>
+
+            <div className="px-6 py-4 bg-zinc-50 border-t border-zinc-100 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsBulkRemedialModalOpen(false)}
+                disabled={isOpeningBulkRemedial}
+                className="px-4 py-2 rounded-xl border border-zinc-300 text-zinc-700 font-semibold text-xs hover:bg-white transition cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmBulkRemedial}
+                disabled={isOpeningBulkRemedial || classStats.eligibleBulkRemedialCount === 0}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs shadow-2xs transition cursor-pointer disabled:opacity-60"
+              >
+                {isOpeningBulkRemedial ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Membuka Remidi Massal...</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Ya, Buka Semua Remidi ({classStats.eligibleBulkRemedialCount})</span>
                   </>
                 )}
               </button>

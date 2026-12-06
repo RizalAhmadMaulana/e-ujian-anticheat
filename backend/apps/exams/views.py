@@ -20,14 +20,16 @@ from .models import ExamPackage, ExamSession, Question, QuestionOption
 from .serializers import ExamPackageSerializer, ExamSessionSerializer
 from .services import (
     calculate_auto_grading_score,
+    count_correct_answers,
     parse_decimal_points,
     rebalance_package_questions_to_100,
+    sync_attempt_history_snapshot,
 )
 from .tokens import is_valid_entry_token, get_session_tokens
 from .parsers import parse_docx_questions, parse_excel_questions, generate_question_excel_template
 from apps.accounts.permissions import IsTeacherRole
 from apps.accounts.models import User, SchoolSetting
-from apps.proctoring.models import StudentAttempt
+from apps.proctoring.models import StudentAttempt, StudentAttemptHistory
 
 class ExamPackageListCreateView(generics.ListCreateAPIView):
     """
@@ -341,17 +343,25 @@ class StartExamSessionView(APIView):
                     }, status=status.HTTP_400_BAD_REQUEST)
 
                 # Siswa memulai ujian remidi yang diizinkan pengawas:
-                # Simpan skor awal sebagai referensi untuk penentuan nilai tertinggi
-                prev_score = float(attempt.total_score) if attempt.total_score is not None else float(answers_dict.get('_previous_score', 0))
+                # Pastikan pengerjaan sebelumnya sudah terarsip lengkap di StudentAttemptHistory
+                sync_attempt_history_snapshot(attempt)
+                max_hist_num = (
+                    attempt.histories.order_by('-attempt_number')
+                    .values_list('attempt_number', flat=True)
+                    .first() or 1
+                )
+                next_num = max(max_hist_num + 1, int(answers_dict.get('_next_attempt_number') or (max_hist_num + 1)))
+
                 attempt.status = StudentAttempt.AttemptStatus.WORKING
                 attempt.screen_orientation = orientation
                 attempt.violation_count = 0
                 attempt.started_at = timezone.now()
                 attempt.finished_at = None
                 attempt.total_score = None
+                attempt.essay_scores = {}
                 attempt.answers_json = {
-                    '_previous_score': prev_score,
-                    '_remedial_allowed': True,
+                    '_attempt_number': next_num,
+                    '_remedial_allowed': False,
                     '_is_remedial': True
                 }
                 attempt.save()
@@ -426,6 +436,8 @@ class SubmitExamAnswersView(APIView):
 
         answers = request.data.get('answers') or request.data.get('answers_json') or {}
         score = calculate_auto_grading_score(attempt, answers)
+        if attempt.status == StudentAttempt.AttemptStatus.SUBMITTED:
+            sync_attempt_history_snapshot(attempt)
 
         return Response({
             "success": True,
@@ -455,9 +467,14 @@ class FinishExamSessionView(APIView):
             calculate_auto_grading_score(attempt, answers)
 
         now = timezone.now()
+        ans_meta = dict(attempt.answers_json) if isinstance(attempt.answers_json, dict) else {}
+        ans_meta['_remedial_allowed'] = False
+        ans_meta.pop('_next_attempt_number', None)
+        attempt.answers_json = ans_meta
         attempt.status = StudentAttempt.AttemptStatus.SUBMITTED
         attempt.finished_at = now
-        attempt.save(update_fields=['status', 'finished_at'])
+        attempt.save(update_fields=['status', 'finished_at', 'answers_json'])
+        sync_attempt_history_snapshot(attempt)
 
         return Response({
             "success": True,
@@ -485,9 +502,14 @@ class VerifyExitPasswordView(APIView):
         # Jika tidak ada password keluar pada sesi, atau input kosong (konfirmasi langsung), atau password cocok:
         if not session.exit_password or not input_password or input_password == session.exit_password.strip().upper():
             now = timezone.now()
+            ans_meta = dict(attempt.answers_json) if isinstance(attempt.answers_json, dict) else {}
+            ans_meta['_remedial_allowed'] = False
+            ans_meta.pop('_next_attempt_number', None)
+            attempt.answers_json = ans_meta
             attempt.status = StudentAttempt.AttemptStatus.SUBMITTED
             attempt.finished_at = now
-            attempt.save(update_fields=['status', 'finished_at'])
+            attempt.save(update_fields=['status', 'finished_at', 'answers_json'])
+            sync_attempt_history_snapshot(attempt)
 
             return Response({
                 "success": True,
@@ -571,17 +593,60 @@ class CancelExamSessionView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _sync_ejournal_violation_stats(session, teacher_user):
+    try:
+        from apps.ejournal.views import get_or_create_journal_with_stats
+        get_or_create_journal_with_stats(session, teacher_user)
+    except Exception:
+        try:
+            from apps.ejournal.models import ExamJournal
+            journal = ExamJournal.objects.filter(session=session).first()
+            if journal:
+                journal.total_violations_recorded = sum(att.violation_count for att in session.attempts.all())
+                journal.save(update_fields=['total_violations_recorded'])
+        except Exception:
+            pass
+
+
+def _open_remedial_for_attempt(attempt, teacher_user):
+    """
+    Mengarsipkan pengerjaan yang telah selesai ke StudentAttemptHistory terlebih dahulu,
+    lalu membuka izin remidi untuk pengerjaan berikutnya tanpa menghapus histori nilai lama.
+    """
+    hist = sync_attempt_history_snapshot(attempt)
+    max_hist_num = (
+        StudentAttemptHistory.objects.filter(attempt=attempt)
+        .order_by('-attempt_number')
+        .values_list('attempt_number', flat=True)
+        .first() or (hist.attempt_number if hist else 1)
+    )
+    next_num = max_hist_num + 1
+
+    # Reset pelanggaran aktif di ruang pengawas untuk pengerjaan baru
+    # (pelanggaran pengerjaan sebelumnya tetap tercatat di StudentAttemptHistory)
+    attempt.violations.all().delete()
+    attempt.violation_count = 0
+
+    current_answers = dict(attempt.answers_json) if isinstance(attempt.answers_json, dict) else {}
+    current_answers['_attempt_number'] = max_hist_num
+    current_answers['_next_attempt_number'] = next_num
+    current_answers['_remedial_allowed'] = True
+    current_answers['_remedial_opened_at'] = timezone.now().isoformat()
+    current_answers['_remedial_opened_by'] = teacher_user.full_name or teacher_user.username
+
+    attempt.answers_json = current_answers
+    attempt.save(update_fields=['answers_json', 'violation_count'])
+    return float(hist.total_score) if (hist and hist.total_score is not None) else float(attempt.total_score or 0)
+
+
 class OpenStudentRemedialView(APIView):
     """
     POST /api/exams/sessions/<uuid:session_id>/students/<uuid:student_id>/open-remedial/
-    Guru Pengawas membuka hak akses remidi untuk siswa tertentu pada sesi ujian mandiri.
-    Menyimpan skor awal siswa, mereset riwayat pelanggaran ke 0,
-    dan mengizinkan siswa mengerjakan ulang dengan jaminan sistem mengambil skor tertinggi.
+    Guru Pengawas membuka atau membatalkan hak akses remidi untuk siswa tertentu.
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, session_id, student_id):
-        # Validasi role Guru / Admin
         if getattr(request.user, 'role', None) not in ['TEACHER', 'ADMIN'] and not request.user.is_staff:
             return Response(
                 {"error": "Hanya Guru Pengawas atau Administrator yang berhak membuka akses remidi siswa."},
@@ -600,56 +665,145 @@ class OpenStudentRemedialView(APIView):
             )
 
         action = request.data.get('action', 'open')
-        current_answers = attempt.answers_json or {}
+        current_answers = dict(attempt.answers_json) if isinstance(attempt.answers_json, dict) else {}
 
         if action == 'close':
             current_answers['_remedial_allowed'] = False
-            attempt.answers_json = current_answers
-            attempt.save(update_fields=['answers_json'])
+            current_answers.pop('_next_attempt_number', None)
+            # Jika siswa belum sempat mengerjakan ulang (finished_at masih ada), kembalikan data pelanggaran & state terakhir dari arsip
+            latest_hist = StudentAttemptHistory.objects.filter(attempt=attempt).order_by('-attempt_number').first()
+            if attempt.finished_at is not None and latest_hist:
+                attempt.violation_count = latest_hist.violation_count
+                attempt.answers_json = current_answers
+                attempt.save(update_fields=['answers_json', 'violation_count'])
+            elif attempt.finished_at is None and latest_hist:
+                # Pemulihan darurat jika dibatalkan saat belum sempat submit ulang
+                attempt.status = latest_hist.status
+                attempt.answers_json = dict(latest_hist.answers_json or {})
+                attempt.answers_json['_remedial_allowed'] = False
+                attempt.essay_scores = dict(latest_hist.essay_scores or {})
+                attempt.total_score = latest_hist.total_score
+                attempt.started_at = latest_hist.started_at or attempt.started_at
+                attempt.finished_at = latest_hist.finished_at
+                attempt.violation_count = latest_hist.violation_count
+                attempt.save()
+            else:
+                attempt.answers_json = current_answers
+                attempt.save(update_fields=['answers_json'])
+
+            _sync_ejournal_violation_stats(session, request.user)
             return Response({
                 "success": True,
-                "message": f"Akses remidi untuk {student.full_name or student.username} telah ditutup kembali.",
+                "message": f"Akses remidi untuk {student.full_name or student.username} telah dibatalkan. Data pengerjaan sebelumnya tetap tersimpan aman.",
                 "student_id": str(student.id),
                 "is_remedial_allowed": False
             }, status=status.HTTP_200_OK)
 
-        # Simpan skor sebelumnya sebagai acuan nilai tertinggi
-        prev_score = float(attempt.total_score) if attempt.total_score is not None else float(current_answers.get('_previous_score', 0))
+        # Pastikan siswa sudah menyelesaikan pengerjaan saat ini sebelum dibuka remidi
+        if attempt.status != StudentAttempt.AttemptStatus.SUBMITTED and attempt.finished_at is None:
+            return Response(
+                {"error": "Siswa belum menyelesaikan pengerjaan saat ini. Siswa harus menyelesaikan pengerjaannya terlebih dahulu sebelum dibuka remidi."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
-        # Reset log pelanggaran siswa pada sesi ini menjadi 0 (bersih)
-        attempt.violations.all().delete()
-        attempt.violation_count = 0
-
-        # Update metadata remedial di answers_json
-        current_answers['_previous_score'] = prev_score
-        current_answers['_remedial_allowed'] = True
-        current_answers['_remedial_opened_at'] = timezone.now().isoformat()
-        current_answers['_remedial_opened_by'] = request.user.full_name or request.user.username
-
-        attempt.answers_json = current_answers
-        attempt.save(update_fields=['answers_json', 'violation_count'])
-
-        # Sinkronkan rekap pelanggaran ke E-Jurnal
-        try:
-            from apps.ejournal.views import get_or_create_journal_with_stats
-            get_or_create_journal_with_stats(session, request.user)
-        except Exception:
-            try:
-                from apps.ejournal.models import ExamJournal
-                journal = ExamJournal.objects.filter(session=session).first()
-                if journal:
-                    journal.total_violations_recorded = sum(att.violation_count for att in session.attempts.all())
-                    journal.save(update_fields=['total_violations_recorded'])
-            except Exception:
-                pass
+        prev_score = _open_remedial_for_attempt(attempt, request.user)
+        _sync_ejournal_violation_stats(session, request.user)
 
         return Response({
             "success": True,
-            "message": f"Akses remidi untuk {student.full_name or student.username} berhasil dibuka. Catatan pelanggaran telah dibersihkan dan nilai awal ({prev_score}) disimpan sebagai acuan skor tertinggi.",
+            "message": f"Akses remidi untuk {student.full_name or student.username} berhasil dibuka. Riwayat pengerjaan sebelumnya (nilai {prev_score}) tetap tersimpan utuh di tabel.",
             "student_id": str(student.id),
             "student_name": student.full_name or student.username,
             "previous_score": prev_score,
             "is_remedial_allowed": True
+        }, status=status.HTTP_200_OK)
+
+
+class OpenBulkRemedialView(APIView):
+    """
+    POST /api/exams/sessions/<uuid:session_id>/open-remedial-bulk/
+    Membuka akses remidi secara serentak untuk seluruh siswa yang SUDAH SELESAI
+    pada sesi dan filter rombel kelas tertentu.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, session_id):
+        if getattr(request.user, 'role', None) not in ['TEACHER', 'ADMIN'] and not request.user.is_staff:
+            return Response(
+                {"error": "Hanya Guru Pengawas atau Administrator yang berhak membuka remidi massal."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        session = get_object_or_404(ExamSession, id=session_id)
+        classroom_param = request.data.get('classroom') or request.data.get('classroom_id') or request.query_params.get('classroom')
+        action = request.data.get('action', 'open')
+
+        target_classroom = None
+        if classroom_param and str(classroom_param).strip().upper() != 'ALL':
+            from apps.accounts.models import ClassRoom
+            if str(classroom_param).strip().isdigit():
+                target_classroom = ClassRoom.objects.filter(id=int(classroom_param)).first()
+            if not target_classroom:
+                target_classroom = ClassRoom.objects.filter(name__iexact=str(classroom_param).strip()).first()
+
+        attempts_qs = StudentAttempt.objects.filter(session=session).select_related('student', 'student__classroom')
+        if target_classroom:
+            attempts_qs = attempts_qs.filter(student__classroom=target_classroom)
+
+        opened_count = 0
+        already_open_count = 0
+        skipped_unfinished_count = 0
+        closed_count = 0
+
+        for att in attempts_qs:
+            ans = att.answers_json if isinstance(att.answers_json, dict) else {}
+            is_rem_open = bool(ans.get('_remedial_allowed'))
+
+            if action == 'close':
+                if is_rem_open:
+                    ans_copy = dict(ans)
+                    ans_copy['_remedial_allowed'] = False
+                    ans_copy.pop('_next_attempt_number', None)
+                    latest_hist = StudentAttemptHistory.objects.filter(attempt=att).order_by('-attempt_number').first()
+                    if att.finished_at is not None and latest_hist:
+                        att.violation_count = latest_hist.violation_count
+                    att.answers_json = ans_copy
+                    att.save(update_fields=['answers_json', 'violation_count'])
+                    closed_count += 1
+                continue
+
+            # Hanya siswa yang SUDAH SELESAI yang dibukakan remidi
+            is_finished = (att.status == StudentAttempt.AttemptStatus.SUBMITTED or att.finished_at is not None)
+            if not is_finished:
+                skipped_unfinished_count += 1
+                continue
+
+            if is_rem_open:
+                already_open_count += 1
+                continue
+
+            _open_remedial_for_attempt(att, request.user)
+            opened_count += 1
+
+        _sync_ejournal_violation_stats(session, request.user)
+
+        cls_label = f"kelas {target_classroom.name}" if target_classroom else session.get_classrooms_display()
+        if action == 'close':
+            msg = f"Berhasil membatalkan akses remidi untuk {closed_count} siswa di {cls_label}."
+        elif opened_count > 0:
+            msg = f"Berhasil membuka remidi serentak untuk {opened_count} siswa yang sudah selesai ({cls_label})."
+            if skipped_unfinished_count > 0:
+                msg += f" {skipped_unfinished_count} siswa yang belum selesai dilewati."
+        else:
+            msg = f"Tidak ada siswa baru yang memenuhi syarat pembukaan remidi ({already_open_count} sudah terbuka, {skipped_unfinished_count} belum selesai)."
+
+        return Response({
+            "success": True,
+            "message": msg,
+            "opened_count": opened_count,
+            "already_open_count": already_open_count,
+            "skipped_unfinished_count": skipped_unfinished_count,
+            "closed_count": closed_count,
         }, status=status.HTTP_200_OK)
 
 
@@ -1146,6 +1300,8 @@ class GradeEssaySubmissionView(APIView):
 
         # Hitung ulang total score secara otomatis
         recalculated_total = calculate_auto_grading_score(attempt, attempt.answers_json or {})
+        if attempt.status == StudentAttempt.AttemptStatus.SUBMITTED or attempt.finished_at is not None:
+            sync_attempt_history_snapshot(attempt)
 
         return Response({
             "success": True,
@@ -1158,10 +1314,330 @@ class GradeEssaySubmissionView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _get_filtered_session_roster(session, classroom_param):
+    """Mengambil daftar siswa, peta attempt, dan peta histori pengerjaan sesuai filter kelas."""
+    target_classroom = None
+    if classroom_param and str(classroom_param).strip().upper() != 'ALL':
+        from apps.accounts.models import ClassRoom
+        if str(classroom_param).strip().isdigit():
+            target_classroom = ClassRoom.objects.filter(id=int(classroom_param)).first()
+        if not target_classroom:
+            target_classroom = ClassRoom.objects.filter(name__iexact=str(classroom_param).strip()).first()
+
+    if target_classroom:
+        students_qs = list(
+            User.objects.filter(classroom=target_classroom, role=User.RoleChoices.STUDENT)
+            .select_related('classroom')
+            .order_by('full_name')
+        )
+        attempts_qs = (
+            StudentAttempt.objects.filter(session=session, student__classroom=target_classroom)
+            .select_related('student', 'student__classroom')
+            .prefetch_related('histories')
+        )
+        classroom_display_name = target_classroom.name
+    else:
+        if session.allow_all_classes:
+            students_qs = list(User.objects.filter(role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
+        elif hasattr(session, 'classrooms') and session.classrooms.exists():
+            students_qs = list(User.objects.filter(classroom__in=session.classrooms.all(), role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
+        elif session.classroom:
+            students_qs = list(User.objects.filter(classroom=session.classroom, role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
+        else:
+            students_qs = list(User.objects.filter(role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
+        attempts_qs = (
+            StudentAttempt.objects.filter(session=session)
+            .select_related('student', 'student__classroom')
+            .prefetch_related('histories')
+        )
+        classroom_display_name = session.get_classrooms_display()
+
+    attempts_by_student = {att.student_id: att for att in attempts_qs}
+
+    enrolled_student_ids = set(s.id for s in students_qs)
+    all_students = list(students_qs)
+    for att in attempts_qs:
+        if att.student_id not in enrolled_student_ids:
+            all_students.append(att.student)
+            enrolled_student_ids.add(att.student_id)
+
+    all_students.sort(key=lambda s: (s.full_name or s.username or "").lower())
+    return all_students, attempts_by_student, classroom_display_name
+
+
+def _build_attempt_entry_dict(
+    attempt_number,
+    attempt_id,
+    history_id,
+    status_code,
+    status_label,
+    answers,
+    essay_scores,
+    started_at,
+    finished_at,
+    violation_count,
+    total_score,
+    package,
+    questions,
+    total_questions_count,
+    essay_questions,
+    is_remedial_allowed=False,
+    include_raw_answers=False,
+):
+    has_essay = len(essay_questions) > 0
+    ans_dict = answers if isinstance(answers, dict) else {}
+    e_scores_dict = essay_scores if isinstance(essay_scores, dict) else {}
+
+    if status_code in ('NOT_STARTED', 'REMEDIAL_WAITING'):
+        correct_cnt = 0
+        all_essays_graded = not has_essay
+        essay_graded_cnt = 0
+        is_essay_graded = not has_essay
+        has_ungraded_essay = False
+        score_val = None
+    else:
+        correct_cnt = count_correct_answers(package, ans_dict, e_scores_dict, questions=questions)
+        all_essays_graded = True
+        essay_graded_cnt = 0
+        if has_essay:
+            for eq in essay_questions:
+                eq_info = e_scores_dict.get(str(eq.id))
+                if isinstance(eq_info, dict) and eq_info.get('score') is not None:
+                    essay_graded_cnt += 1
+                else:
+                    all_essays_graded = False
+        is_essay_graded = (not has_essay) or (all_essays_graded and status_code == StudentAttempt.AttemptStatus.SUBMITTED)
+        has_ungraded_essay = bool(has_essay and status_code == StudentAttempt.AttemptStatus.SUBMITTED and not all_essays_graded)
+        if status_code == StudentAttempt.AttemptStatus.SUBMITTED:
+            score_val = float(total_score) if total_score is not None else 0.0
+        else:
+            score_val = None
+
+    entry = {
+        "attempt_number": attempt_number,
+        "attempt_id": str(attempt_id) if attempt_id else None,
+        "history_id": str(history_id) if history_id else None,
+        "status": status_code,
+        "status_label": status_label,
+        "total_score": score_val,
+        "correct_count": correct_cnt,
+        "total_questions": total_questions_count,
+        "has_essay": has_essay,
+        "is_essay_graded": is_essay_graded,
+        "has_ungraded_essay": has_ungraded_essay,
+        "essay_graded_count": essay_graded_cnt,
+        "total_essay_questions": len(essay_questions),
+        "violation_count": violation_count or 0,
+        "is_remedial_allowed": is_remedial_allowed,
+        "started_at": started_at.isoformat() if started_at else None,
+        "finished_at": finished_at.isoformat() if finished_at else None,
+        "finished_date": timezone.localtime(finished_at).strftime("%d/%m/%Y") if finished_at else "-",
+        "finished_time": timezone.localtime(finished_at).strftime("%H:%M:%S") if finished_at else "-",
+    }
+    if include_raw_answers:
+        entry["answers_json"] = ans_dict
+        entry["essay_scores"] = e_scores_dict
+    return entry
+
+
+def _build_student_attempt_rows(att, package, questions, total_questions_count, essay_questions, include_raw_answers=False):
+    """Menyusun daftar berurut Pengerjaan 1, Pengerjaan 2, dst. untuk seorang siswa."""
+    if not att:
+        return [
+            _build_attempt_entry_dict(
+                attempt_number=1,
+                attempt_id=None,
+                history_id=None,
+                status_code="NOT_STARTED",
+                status_label="Belum Masuk",
+                answers={},
+                essay_scores={},
+                started_at=None,
+                finished_at=None,
+                violation_count=0,
+                total_score=None,
+                package=package,
+                questions=questions,
+                total_questions_count=total_questions_count,
+                essay_questions=essay_questions,
+                is_remedial_allowed=False,
+                include_raw_answers=include_raw_answers,
+            )
+        ]
+
+    answers = att.answers_json if isinstance(att.answers_json, dict) else {}
+    essay_scores = att.essay_scores if isinstance(att.essay_scores, dict) else {}
+    is_remedial_allowed = bool(answers.get('_remedial_allowed'))
+
+    # Self-healing status jika siswa sudah finish namun status tertimpa
+    if att.finished_at is not None and not is_remedial_allowed and att.status != StudentAttempt.AttemptStatus.SUBMITTED:
+        att.status = StudentAttempt.AttemptStatus.SUBMITTED
+        att.save(update_fields=['status'])
+
+    histories = list(att.histories.all().order_by('attempt_number'))
+    entries_by_num = {}
+
+    if histories:
+        status_label_map = dict(StudentAttempt.AttemptStatus.choices)
+        for h in histories:
+            entries_by_num[h.attempt_number] = _build_attempt_entry_dict(
+                attempt_number=h.attempt_number,
+                attempt_id=att.id,
+                history_id=h.id,
+                status_code=h.status,
+                status_label=status_label_map.get(h.status, h.status),
+                answers=h.answers_json,
+                essay_scores=h.essay_scores,
+                started_at=h.started_at,
+                finished_at=h.finished_at,
+                violation_count=h.violation_count,
+                total_score=h.total_score,
+                package=package,
+                questions=questions,
+                total_questions_count=total_questions_count,
+                essay_questions=essay_questions,
+                is_remedial_allowed=False,
+                include_raw_answers=include_raw_answers,
+            )
+    elif '_previous_score' in answers:
+        # Dukungan data remidi legacy sebelum tabel StudentAttemptHistory ada
+        entries_by_num[1] = _build_attempt_entry_dict(
+            attempt_number=1,
+            attempt_id=att.id,
+            history_id=None,
+            status_code=StudentAttempt.AttemptStatus.SUBMITTED,
+            status_label="Selesai Terkirim",
+            answers={},
+            essay_scores={},
+            started_at=None,
+            finished_at=None,
+            violation_count=0,
+            total_score=answers.get('_previous_score'),
+            package=package,
+            questions=questions,
+            total_questions_count=total_questions_count,
+            essay_questions=essay_questions,
+            is_remedial_allowed=False,
+            include_raw_answers=include_raw_answers,
+        )
+        if not is_remedial_allowed or att.finished_at is None:
+            rem_score = answers.get('_remedial_score', att.total_score) if att.status == StudentAttempt.AttemptStatus.SUBMITTED else None
+            entries_by_num[2] = _build_attempt_entry_dict(
+                attempt_number=2,
+                attempt_id=att.id,
+                history_id=None,
+                status_code=att.status,
+                status_label=att.get_status_display(),
+                answers=answers,
+                essay_scores=essay_scores,
+                started_at=att.started_at,
+                finished_at=att.finished_at,
+                violation_count=att.violation_count,
+                total_score=rem_score,
+                package=package,
+                questions=questions,
+                total_questions_count=total_questions_count,
+                essay_questions=essay_questions,
+                is_remedial_allowed=False,
+                include_raw_answers=include_raw_answers,
+            )
+
+    # Sinkronkan kondisi pengerjaan aktif saat ini
+    if is_remedial_allowed and (att.status == StudentAttempt.AttemptStatus.SUBMITTED or att.finished_at is not None):
+        cur_num = int(answers.get('_attempt_number') or (max(entries_by_num.keys()) if entries_by_num else 1))
+        if cur_num not in entries_by_num:
+            entries_by_num[cur_num] = _build_attempt_entry_dict(
+                attempt_number=cur_num,
+                attempt_id=att.id,
+                history_id=None,
+                status_code=StudentAttempt.AttemptStatus.SUBMITTED,
+                status_label="Selesai Terkirim",
+                answers=answers,
+                essay_scores=essay_scores,
+                started_at=att.started_at,
+                finished_at=att.finished_at,
+                violation_count=att.violation_count,
+                total_score=att.total_score,
+                package=package,
+                questions=questions,
+                total_questions_count=total_questions_count,
+                essay_questions=essay_questions,
+                is_remedial_allowed=False,
+                include_raw_answers=include_raw_answers,
+            )
+        next_num = int(answers.get('_next_attempt_number') or (max(entries_by_num.keys()) + 1))
+        entries_by_num[next_num] = _build_attempt_entry_dict(
+            attempt_number=next_num,
+            attempt_id=att.id,
+            history_id=None,
+            status_code="REMEDIAL_WAITING",
+            status_label="Menunggu Siswa",
+            answers={},
+            essay_scores={},
+            started_at=None,
+            finished_at=None,
+            violation_count=0,
+            total_score=None,
+            package=package,
+            questions=questions,
+            total_questions_count=total_questions_count,
+            essay_questions=essay_questions,
+            is_remedial_allowed=True,
+            include_raw_answers=include_raw_answers,
+        )
+    elif att.finished_at is None:
+        # Siswa sedang aktif mengerjakan (WORKING / LOCKED_VIOLATION / DISQUALIFIED)
+        active_num = int(answers.get('_attempt_number') or ((max(entries_by_num.keys()) + 1) if entries_by_num else 1))
+        entries_by_num[active_num] = _build_attempt_entry_dict(
+            attempt_number=active_num,
+            attempt_id=att.id,
+            history_id=None,
+            status_code=att.status,
+            status_label=att.get_status_display(),
+            answers=answers,
+            essay_scores=essay_scores,
+            started_at=att.started_at,
+            finished_at=None,
+            violation_count=att.violation_count,
+            total_score=None,
+            package=package,
+            questions=questions,
+            total_questions_count=total_questions_count,
+            essay_questions=essay_questions,
+            is_remedial_allowed=False,
+            include_raw_answers=include_raw_answers,
+        )
+    else:
+        active_num = int(answers.get('_attempt_number') or (max(entries_by_num.keys()) if entries_by_num else 1))
+        if active_num not in entries_by_num:
+            entries_by_num[active_num] = _build_attempt_entry_dict(
+                attempt_number=active_num,
+                attempt_id=att.id,
+                history_id=None,
+                status_code=att.status,
+                status_label=att.get_status_display(),
+                answers=answers,
+                essay_scores=essay_scores,
+                started_at=att.started_at,
+                finished_at=att.finished_at,
+                violation_count=att.violation_count,
+                total_score=att.total_score,
+                package=package,
+                questions=questions,
+                total_questions_count=total_questions_count,
+                essay_questions=essay_questions,
+                is_remedial_allowed=False,
+                include_raw_answers=include_raw_answers,
+            )
+
+    return [entries_by_num[k] for k in sorted(entries_by_num.keys())]
+
+
 class SessionStudentResultsView(APIView):
     """
     GET /api/exams/sessions/<uuid:session_id>/student-results/
-    Mengambil ringkasan rekapitulasi nilai seluruh siswa pada sesi ujian tertentu beserta statistik kelas
+    Mengambil ringkasan rekapitulasi nilai seluruh siswa (termasuk multi-baris Pengerjaan 1, 2, dst.)
+    serta statistik kelas berbasis nilai pengerjaan terbaru/terakhir per siswa.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -1174,182 +1650,68 @@ class SessionStudentResultsView(APIView):
         essay_questions = [q for q in questions if q.question_type == Question.QuestionTypeChoices.ESSAY]
         has_essay = len(essay_questions) > 0
 
-        # Ambil filter kelas dari parameter query (ID atau nama kelas)
         classroom_param = request.query_params.get('classroom') or request.query_params.get('classroom_id')
-        target_classroom = None
-        if classroom_param and str(classroom_param).strip().upper() != 'ALL':
-            from apps.accounts.models import ClassRoom
-            if str(classroom_param).strip().isdigit():
-                target_classroom = ClassRoom.objects.filter(id=int(classroom_param)).first()
-            if not target_classroom:
-                target_classroom = ClassRoom.objects.filter(name__iexact=str(classroom_param).strip()).first()
-
-        # Ambil daftar seluruh siswa yang berhak mengikuti sesi ujian ini
-        if target_classroom:
-            students_qs = list(User.objects.filter(classroom=target_classroom, role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            attempts_qs = StudentAttempt.objects.filter(session=session, student__classroom=target_classroom).select_related('student', 'student__classroom')
-            classroom_display_name = target_classroom.name
-        else:
-            if session.allow_all_classes:
-                students_qs = list(User.objects.filter(role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            elif hasattr(session, 'classrooms') and session.classrooms.exists():
-                students_qs = list(User.objects.filter(classroom__in=session.classrooms.all(), role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            elif session.classroom:
-                students_qs = list(User.objects.filter(classroom=session.classroom, role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            else:
-                students_qs = list(User.objects.filter(role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            attempts_qs = StudentAttempt.objects.filter(session=session).select_related('student', 'student__classroom')
-            classroom_display_name = session.get_classrooms_display()
-
-        # Peta attempt yang sudah tersimpan untuk sesi ini
-        attempts_by_student = {att.student_id: att for att in attempts_qs}
-
-        # Gabungkan siswa yang terdaftar maupun siswa yang telah memiliki attempt
-        enrolled_student_ids = set(s.id for s in students_qs)
-        all_students = list(students_qs)
-        for att in attempts_qs:
-            if att.student_id not in enrolled_student_ids:
-                all_students.append(att.student)
-                enrolled_student_ids.add(att.student_id)
-
-        all_students.sort(key=lambda s: (s.full_name or s.username or "").lower())
+        all_students, attempts_by_student, classroom_display_name = _get_filtered_session_roster(session, classroom_param)
 
         students_data = []
         scores_list = []
 
         for st in all_students:
             att = attempts_by_student.get(st.id)
-            if att:
-                answers = att.answers_json or {}
-                essay_scores = att.essay_scores or {}
+            attempt_rows = _build_student_attempt_rows(
+                att, package, questions, total_questions_count, essay_questions, include_raw_answers=False
+            )
 
-                is_remedial_allowed = bool(isinstance(answers, dict) and answers.get('_remedial_allowed'))
+            submitted_rows = [r for r in attempt_rows if r["status"] == StudentAttempt.AttemptStatus.SUBMITTED]
+            working_rows = [r for r in attempt_rows if r["status"] in (StudentAttempt.AttemptStatus.WORKING, StudentAttempt.AttemptStatus.LOCKED_VIOLATION)]
+            waiting_rows = [r for r in attempt_rows if r["status"] == "REMEDIAL_WAITING"]
 
-                # SELF-HEALING / DATA CONSISTENCY RECOVERY:
-                # Jika siswa sudah punya finished_at (sudah menyelesaikan ujian dan submit),
-                # dan BUKAN dalam masa remidi aktif, maka status MUTLAK HARUS SUBMITTED!
-                if att.finished_at is not None and not is_remedial_allowed and att.status != StudentAttempt.AttemptStatus.SUBMITTED:
-                    att.status = StudentAttempt.AttemptStatus.SUBMITTED
-                    att.save(update_fields=['status'])
+            latest_submitted = submitted_rows[-1] if submitted_rows else None
+            latest_row = attempt_rows[-1]
 
-                # Hitung butir soal yang benar untuk pilihan ganda & objektif
-                correct_count = 0
-                for q in questions:
-                    ans = answers.get(str(q.id)) or answers.get(f"q_{q.order_number}")
-                    if ans is None:
-                        continue
-                    if q.question_type == Question.QuestionTypeChoices.MULTIPLE_CHOICE:
-                        correct_opt = next((o for o in q.options.all() if o.is_correct), None)
-                        if correct_opt:
-                            raw_str = str(ans).strip()
-                            if raw_str == str(correct_opt.id) or raw_str.upper() == correct_opt.option_label.strip().upper():
-                                correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.MULTIPLE_CHOICE_COMPLEX:
-                        correct_labels = set(q.options.filter(is_correct=True).values_list('option_label', flat=True))
-                        student_items = set(str(x).strip().upper() for x in ans) if isinstance(ans, list) else set()
-                        if student_items == correct_labels:
-                            correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.SHORT_ANSWER:
-                        extra = q.extra_data or {}
-                        accepted = extra.get('exact_keys') or extra.get('accepted_answers') or extra.get('keys') or []
-                        if isinstance(accepted, str):
-                            accepted = [x.strip() for x in accepted.split('/') if x.strip()]
-                        if any(str(ans).strip().lower() == str(acc).strip().lower() for acc in accepted):
-                            correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.TRUE_FALSE_MATRIX:
-                        extra = q.extra_data or {}
-                        rows = extra.get('rows', [])
-                        if isinstance(ans, dict) and rows:
-                            if sum(1 for i, r in enumerate(rows) if ans.get(str(i)) == bool(r.get('correct') or r.get('is_correct'))) == len(rows):
-                                correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.MATCHING_PAIR:
-                        extra = q.extra_data or {}
-                        pairs = extra.get('pairs', [])
-                        if isinstance(ans, dict) and pairs:
-                            if sum(1 for p in pairs if str(ans.get(p.get('left'), '')).strip().lower() == str(p.get('right', '')).strip().lower()) == len(pairs):
-                                correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.ESSAY:
-                        e_info = essay_scores.get(str(q.id), {})
-                        if e_info.get('score', 0) > 0:
-                            correct_count += 1
+            if latest_submitted and latest_submitted["total_score"] is not None and not latest_submitted["has_ungraded_essay"]:
+                scores_list.append(latest_submitted["total_score"])
 
-                # Cek kelengkapan penilaian esai
-                all_essays_graded = True
-                essay_graded_count = 0
-                if has_essay:
-                    for eq in essay_questions:
-                        eq_id_str = str(eq.id)
-                        eq_info = essay_scores.get(eq_id_str)
-                        if isinstance(eq_info, dict) and eq_info.get('score') is not None:
-                            essay_graded_count += 1
-                        else:
-                            all_essays_graded = False
+            is_remedial_allowed = bool(waiting_rows) or bool(
+                att and isinstance(att.answers_json, dict) and att.answers_json.get('_remedial_allowed')
+            )
+            can_open_remedial = bool(
+                att
+                and not is_remedial_allowed
+                and (att.status == StudentAttempt.AttemptStatus.SUBMITTED or att.finished_at is not None)
+            )
 
-                is_essay_graded = (not has_essay) or (all_essays_graded and att.status == StudentAttempt.AttemptStatus.SUBMITTED)
-                has_ungraded_essay = bool(has_essay and att.status == StudentAttempt.AttemptStatus.SUBMITTED and not all_essays_graded)
-
-                score_val = float(att.total_score) if att.total_score is not None else (0.0 if att.status == StudentAttempt.AttemptStatus.SUBMITTED else None)
-                if score_val is not None and not has_ungraded_essay:
-                    scores_list.append(score_val)
-
-                is_remedial_allowed = bool(isinstance(answers, dict) and answers.get('_remedial_allowed'))
-                prev_score = answers.get('_previous_score') if isinstance(answers, dict) else None
-                rem_score = answers.get('_remedial_score') if isinstance(answers, dict) else None
-                highest_sc = answers.get('_highest_score') if isinstance(answers, dict) else None
-
-                students_data.append({
-                    "attempt_id": str(att.id),
-                    "student_id": str(st.id),
-                    "nisn": st.nisn or st.username or "-",
-                    "student_name": st.full_name or st.username,
-                    "classroom_id": st.classroom_id,
-                    "classroom_name": st.classroom.name if getattr(st, 'classroom', None) else classroom_display_name,
-                    "status": att.status,
-                    "status_label": att.get_status_display(),
-                    "total_score": score_val,
-                    "correct_count": correct_count,
-                    "total_questions": total_questions_count,
-                    "has_essay": has_essay,
-                    "is_essay_graded": is_essay_graded,
-                    "has_ungraded_essay": has_ungraded_essay,
-                    "essay_graded_count": essay_graded_count,
-                    "total_essay_questions": len(essay_questions),
-                    "violation_count": att.violation_count,
-                    "is_remedial_allowed": is_remedial_allowed,
-                    "previous_score": float(prev_score) if prev_score is not None else None,
-                    "remedial_score": float(rem_score) if rem_score is not None else None,
-                    "highest_score": float(highest_sc) if highest_sc is not None else None,
-                    "started_at": att.started_at.isoformat() if att.started_at else None,
-                    "finished_at": att.finished_at.isoformat() if att.finished_at else None,
-                    "finished_date": timezone.localtime(att.finished_at).strftime("%d/%m/%Y") if att.finished_at else "-",
-                    "finished_time": timezone.localtime(att.finished_at).strftime("%H:%M:%S") if att.finished_at else "-",
-                })
-            else:
-                students_data.append({
-                    "attempt_id": None,
-                    "student_id": str(st.id),
-                    "nisn": st.nisn or st.username or "-",
-                    "student_name": st.full_name or st.username,
-                    "classroom_id": st.classroom_id,
-                    "classroom_name": st.classroom.name if getattr(st, 'classroom', None) else classroom_display_name,
-                    "status": "NOT_STARTED",
-                    "status_label": "Belum Masuk",
-                    "total_score": None,
-                    "correct_count": 0,
-                    "total_questions": total_questions_count,
-                    "has_essay": has_essay,
-                    "is_essay_graded": not has_essay,
-                    "has_ungraded_essay": False,
-                    "essay_graded_count": 0,
-                    "total_essay_questions": len(essay_questions),
-                    "violation_count": 0,
-                    "is_remedial_allowed": False,
-                    "previous_score": None,
-                    "remedial_score": None,
-                    "highest_score": None,
-                    "started_at": None,
-                    "finished_at": None,
-                })
+            display_ref = latest_submitted or latest_row
+            students_data.append({
+                "attempt_id": str(att.id) if att else None,
+                "student_id": str(st.id),
+                "nisn": st.nisn or st.username or "-",
+                "student_name": st.full_name or st.username,
+                "classroom_id": st.classroom_id,
+                "classroom_name": st.classroom.name if getattr(st, 'classroom', None) else classroom_display_name,
+                "status": display_ref["status"],
+                "status_label": display_ref["status_label"],
+                "latest_status": latest_row["status"],
+                "total_score": latest_submitted["total_score"] if latest_submitted else None,
+                "correct_count": display_ref["correct_count"],
+                "total_questions": total_questions_count,
+                "has_essay": has_essay,
+                "is_essay_graded": display_ref["is_essay_graded"],
+                "has_ungraded_essay": display_ref["has_ungraded_essay"],
+                "essay_graded_count": display_ref["essay_graded_count"],
+                "total_essay_questions": len(essay_questions),
+                "violation_count": display_ref["violation_count"],
+                "is_remedial_allowed": is_remedial_allowed,
+                "can_open_remedial": can_open_remedial,
+                "has_submitted_any": len(submitted_rows) > 0,
+                "is_working_any": len(working_rows) > 0,
+                "attempt_count": len(attempt_rows),
+                "started_at": display_ref["started_at"],
+                "finished_at": display_ref["finished_at"],
+                "finished_date": display_ref["finished_date"],
+                "finished_time": display_ref["finished_time"],
+                "attempts": attempt_rows,
+            })
 
         avg_score = round(sum(scores_list) / len(scores_list), 1) if scores_list else 0.0
         max_score = max(scores_list) if scores_list else 0.0
@@ -1372,9 +1734,10 @@ class SessionStudentResultsView(APIView):
             "total_essay_questions": len(essay_questions),
             "statistics": {
                 "total_students": len(students_data),
-                "submitted_count": len(scores_list),
-                "in_progress_count": len([s for s in students_data if s["status"] == "WORKING"]),
-                "not_started_count": len([s for s in students_data if s["status"] == "NOT_STARTED"]),
+                "submitted_count": len([s for s in students_data if s["has_submitted_any"]]),
+                "in_progress_count": len([s for s in students_data if s["is_working_any"]]),
+                "not_started_count": len([s for s in students_data if s["latest_status"] == "NOT_STARTED"]),
+                "eligible_bulk_remedial_count": len([s for s in students_data if s["can_open_remedial"]]),
                 "average_score": avg_score,
                 "highest_score": max_score,
                 "lowest_score": min_score,
@@ -1386,7 +1749,8 @@ class SessionStudentResultsView(APIView):
 class StudentAttemptDetailBreakdownView(APIView):
     """
     GET /api/exams/attempts/<uuid:attempt_id>/breakdown/
-    Mengambil rincian lembar jawaban siswa per nomor butir soal (soal, jawaban siswa, kunci, status benar/salah, perolehan poin)
+    Mendukung ?history_id=<uuid> atau ?attempt_number=<int> untuk meninjau lembar jawaban
+    dari Pengerjaan 1, Pengerjaan 2, dst. secara spesifik.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -1399,8 +1763,24 @@ class StudentAttemptDetailBreakdownView(APIView):
         package = session.package
         questions = Question.objects.filter(package=package).prefetch_related('options').order_by('order_number')
 
-        answers = attempt.answers_json or {}
-        essay_scores = attempt.essay_scores or {}
+        history_id = request.query_params.get('history_id')
+        attempt_num_param = request.query_params.get('attempt_number')
+        history_obj = None
+        if history_id:
+            history_obj = StudentAttemptHistory.objects.filter(id=history_id, attempt=attempt).first()
+        elif attempt_num_param and str(attempt_num_param).isdigit():
+            history_obj = StudentAttemptHistory.objects.filter(attempt=attempt, attempt_number=int(attempt_num_param)).first()
+
+        if history_obj:
+            answers = history_obj.answers_json or {}
+            essay_scores = history_obj.essay_scores or {}
+            score_display = float(history_obj.total_score) if history_obj.total_score is not None else 0.0
+            attempt_number = history_obj.attempt_number
+        else:
+            answers = attempt.answers_json or {}
+            essay_scores = attempt.essay_scores or {}
+            score_display = float(attempt.total_score) if attempt.total_score is not None else 0.0
+            attempt_number = int(answers.get('_attempt_number') or 1) if isinstance(answers, dict) else 1
 
         items = []
         total_correct_count = 0
@@ -1615,12 +1995,13 @@ class StudentAttemptDetailBreakdownView(APIView):
         return Response({
             "success": True,
             "attempt_id": str(attempt.id),
+            "attempt_number": attempt_number,
             "student_name": attempt.student.full_name,
             "nisn": attempt.student.nisn,
             "classroom": attempt.student.classroom.name if getattr(attempt.student, 'classroom', None) else session.get_classrooms_display(),
             "session_title": session.package.title if session.package else "Sesi Ujian",
             "subject_name": package.subject_name if package else "-",
-            "total_score": float(attempt.total_score) if attempt.total_score is not None else 0.0,
+            "total_score": score_display,
             "total_max_points": round(sum(float(q.points if q.points is not None else 0) for q in questions), 2),
             "total_correct": total_correct_count,
             "total_incorrect": total_incorrect_count,
@@ -1632,8 +2013,11 @@ class StudentAttemptDetailBreakdownView(APIView):
 class ExportSessionResultsExcelView(APIView):
     """
     GET /api/exams/sessions/<uuid:session_id>/export-results-excel/
-    Mengunduh berkas Excel (.xlsx) resmi rekapitulasi nilai dan analisis lembar jawaban per butir soal
-    Mendukung parameter query ?classroom=... dan ?status=...
+    Mengunduh berkas Excel (.xlsx) multi-sheet dinamis:
+      - Rekap Pengerjaan 1
+      - Rekap Pengerjaan 2 (hanya peserta remidi + catatan jumlah peserta remidi di atas)
+      - ...
+      - Kunci Jawaban & Butir Soal
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -1641,146 +2025,36 @@ class ExportSessionResultsExcelView(APIView):
         session = get_object_or_404(ExamSession.objects.select_related('package', 'classroom'), id=session_id)
         package = session.package
         questions = list(Question.objects.filter(package=package).prefetch_related('options').order_by('order_number')) if package else []
+        total_questions_count = len(questions)
+        essay_questions = [q for q in questions if q.question_type == Question.QuestionTypeChoices.ESSAY]
 
         classroom_param = request.query_params.get('classroom') or request.query_params.get('classroom_id')
         status_param = request.query_params.get('status')
 
-        target_classroom = None
-        if classroom_param and str(classroom_param).strip().upper() != 'ALL':
-            from apps.accounts.models import ClassRoom
-            if str(classroom_param).strip().isdigit():
-                target_classroom = ClassRoom.objects.filter(id=int(classroom_param)).first()
-            if not target_classroom:
-                target_classroom = ClassRoom.objects.filter(name__iexact=str(classroom_param).strip()).first()
+        all_students, attempts_by_student, classroom_display_name = _get_filtered_session_roster(session, classroom_param)
 
-        if target_classroom:
-            students_qs = list(User.objects.filter(classroom=target_classroom, role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            attempts_qs = StudentAttempt.objects.filter(session=session, student__classroom=target_classroom).select_related('student', 'student__classroom')
-            classroom_display_name = target_classroom.name
-        else:
-            if session.allow_all_classes:
-                students_qs = list(User.objects.filter(role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            elif hasattr(session, 'classrooms') and session.classrooms.exists():
-                students_qs = list(User.objects.filter(classroom__in=session.classrooms.all(), role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            elif session.classroom:
-                students_qs = list(User.objects.filter(classroom=session.classroom, role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            else:
-                students_qs = list(User.objects.filter(role=User.RoleChoices.STUDENT).select_related('classroom').order_by('full_name'))
-            attempts_qs = StudentAttempt.objects.filter(session=session).select_related('student', 'student__classroom')
-            classroom_display_name = session.get_classrooms_display()
-
-        attempts_by_student = {att.student_id: att for att in attempts_qs}
-
-        enrolled_student_ids = set(s.id for s in students_qs)
-        all_students = list(students_qs)
-        for att in attempts_qs:
-            if att.student_id not in enrolled_student_ids:
-                all_students.append(att.student)
-                enrolled_student_ids.add(att.student_id)
-
-        all_students.sort(key=lambda s: (s.full_name or s.username or "").lower())
-
-        students_data = []
+        students_with_attempts = []
         for st in all_students:
             att = attempts_by_student.get(st.id)
-            if att:
-                answers = att.answers_json or {}
-                essay_scores = att.essay_scores or {}
-
-                is_remedial_allowed = bool(isinstance(answers, dict) and answers.get('_remedial_allowed'))
-
-                # SELF-HEALING / DATA CONSISTENCY RECOVERY:
-                # Jika siswa sudah punya finished_at (sudah menyelesaikan ujian dan submit),
-                # dan BUKAN dalam masa remidi aktif, maka status MUTLAK HARUS SUBMITTED!
-                if att.finished_at is not None and not is_remedial_allowed and att.status != StudentAttempt.AttemptStatus.SUBMITTED:
-                    att.status = StudentAttempt.AttemptStatus.SUBMITTED
-                    att.save(update_fields=['status'])
-                correct_count = 0
-                for q in questions:
-                    ans = answers.get(str(q.id)) or answers.get(f"q_{q.order_number}")
-                    if ans is None:
-                        continue
-                    if q.question_type == Question.QuestionTypeChoices.MULTIPLE_CHOICE:
-                        correct_opt = next((o for o in q.options.all() if o.is_correct), None)
-                        if correct_opt and (str(ans).strip() == str(correct_opt.id) or str(ans).strip().upper() == correct_opt.option_label.strip().upper()):
-                            correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.MULTIPLE_CHOICE_COMPLEX:
-                        correct_labels = set(q.options.filter(is_correct=True).values_list('option_label', flat=True))
-                        student_items = set(str(x).strip().upper() for x in ans) if isinstance(ans, list) else set()
-                        if student_items == correct_labels:
-                            correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.SHORT_ANSWER:
-                        extra = q.extra_data or {}
-                        accepted = extra.get('exact_keys') or extra.get('accepted_answers') or []
-                        if isinstance(accepted, str):
-                            accepted = [x.strip() for x in accepted.split('/') if x.strip()]
-                        if any(str(ans).strip().lower() == str(acc).strip().lower() for acc in accepted):
-                            correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.TRUE_FALSE_MATRIX:
-                        extra = q.extra_data or {}
-                        rows = extra.get('rows', [])
-                        if isinstance(ans, dict) and rows:
-                            if sum(1 for i, r in enumerate(rows) if ans.get(str(i)) == bool(r.get('correct') or r.get('is_correct'))) == len(rows):
-                                correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.MATCHING_PAIR:
-                        extra = q.extra_data or {}
-                        pairs = extra.get('pairs', [])
-                        if isinstance(ans, dict) and pairs:
-                            if sum(1 for p in pairs if str(ans.get(p.get('left'), '')).strip().lower() == str(p.get('right', '')).strip().lower()) == len(pairs):
-                                correct_count += 1
-                    elif q.question_type == Question.QuestionTypeChoices.ESSAY:
-                        e_info = essay_scores.get(str(q.id), {})
-                        if e_info.get('score', 0) > 0:
-                            correct_count += 1
-
-                essay_questions = [q for q in questions if q.question_type == Question.QuestionTypeChoices.ESSAY]
-                has_essay = len(essay_questions) > 0
-                all_essays_graded = True
-                if has_essay:
-                    for eq in essay_questions:
-                        eq_info = essay_scores.get(str(eq.id))
-                        if not (isinstance(eq_info, dict) and eq_info.get('score') is not None):
-                            all_essays_graded = False
-                has_ungraded_essay = bool(has_essay and att.status == StudentAttempt.AttemptStatus.SUBMITTED and not all_essays_graded)
-
-                score_val = float(att.total_score) if att.total_score is not None else (0.0 if att.status == StudentAttempt.AttemptStatus.SUBMITTED else None)
-                students_data.append({
-                    "student_id": st.id,
-                    "nisn": st.nisn or st.username or "-",
-                    "student_name": st.full_name or st.username,
-                    "classroom_name": st.classroom.name if getattr(st, 'classroom', None) else classroom_display_name,
-                    "status": att.status,
-                    "total_score": score_val,
-                    "has_ungraded_essay": has_ungraded_essay,
-                    "correct_count": correct_count,
-                    "violation_count": att.violation_count,
-                    "finished_at": att.finished_at.isoformat() if att.finished_at else None,
-                })
-            else:
-                students_data.append({
-                    "student_id": st.id,
-                    "nisn": st.nisn or st.username or "-",
-                    "student_name": st.full_name or st.username,
-                    "classroom_name": st.classroom.name if getattr(st, 'classroom', None) else classroom_display_name,
-                    "status": "NOT_STARTED",
-                    "total_score": None,
-                    "has_ungraded_essay": False,
-                    "correct_count": 0,
-                    "violation_count": 0,
-                })
-
-        # Filter status jika diminta (contoh: SUBMITTED atau WORKING)
-        if status_param and str(status_param).strip().upper() != 'ALL':
-            st_filter = str(status_param).strip().upper()
-            if st_filter == 'SUBMITTED':
-                students_data = [s for s in students_data if s["status"] == "SUBMITTED"]
-            elif st_filter in ['WORKING', 'IN_PROGRESS']:
-                students_data = [s for s in students_data if s["status"] in ["WORKING", "LOCKED_VIOLATION"]]
-            else:
-                students_data = [s for s in students_data if s["status"] == st_filter]
+            attempt_rows = _build_student_attempt_rows(
+                att, package, questions, total_questions_count, essay_questions, include_raw_answers=True
+            )
+            students_with_attempts.append({
+                "student_id": st.id,
+                "nisn": st.nisn or st.username or "-",
+                "student_name": st.full_name or st.username,
+                "classroom_name": st.classroom.name if getattr(st, 'classroom', None) else classroom_display_name,
+                "attempts": attempt_rows,
+            })
 
         from .excel_results_generator import generate_session_results_excel
-        excel_bytes = generate_session_results_excel(session, questions, students_data, attempts_by_student, classroom_display=classroom_display_name)
+        excel_bytes = generate_session_results_excel(
+            session,
+            questions,
+            students_with_attempts,
+            classroom_display=classroom_display_name,
+            status_filter=status_param,
+        )
 
         cls_slug = classroom_display_name.replace(', ', '_').replace(' ', '_')
         subj_slug = (package.subject_name or 'Ujian').replace(' ', '_') if package else 'Ujian'
