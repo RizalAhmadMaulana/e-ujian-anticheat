@@ -787,24 +787,24 @@ export default function StudentResults() {
               </div>
             </div>
           ) : (
-            <table className="w-full text-left text-xs">
-              <thead className="bg-zinc-50 border-b border-zinc-200 text-zinc-600 font-semibold uppercase tracking-wider text-[10px]">
+            <table className="w-full text-left text-xs border-collapse border-t border-slate-200">
+              <thead className="bg-slate-100 border-b-2 border-slate-300 text-slate-700 font-bold uppercase tracking-wider text-[10px]">
                 <tr>
-                  <th className="py-3 px-3 text-center w-12">No</th>
-                  <th className="py-3 px-3">NISN</th>
-                  <th className="py-3 px-4">Nama Siswa</th>
-                  <th className="py-3 px-3">Kelas</th>
-                  <th className="py-3 px-3 text-center">Pengerjaan</th>
-                  <th className="py-3 px-3 text-center">Waktu Selesai</th>
-                  <th className="py-3 px-3">Durasi</th>
-                  <th className="py-3 px-3 text-center">Jawaban Benar</th>
-                  <th className="py-3 px-3 text-center">Sensor Anti-Cheat</th>
-                  <th className="py-3 px-3 text-center">Status</th>
-                  <th className="py-3 px-4 text-center">Nilai Akhir</th>
+                  <th className="py-3 px-3 text-center w-12 border-r border-slate-200">No</th>
+                  <th className="py-3 px-3 border-r border-slate-200">NISN</th>
+                  <th className="py-3 px-4 border-r border-slate-200">Nama Siswa</th>
+                  <th className="py-3 px-3 text-center border-r border-slate-200">Kelas</th>
+                  <th className="py-3 px-3 text-center border-r border-slate-200">Pengerjaan</th>
+                  <th className="py-3 px-3 text-center border-r border-slate-200">Waktu Selesai</th>
+                  <th className="py-3 px-3 text-center border-r border-slate-200">Durasi</th>
+                  <th className="py-3 px-3 text-center border-r border-slate-200">Jawaban Benar</th>
+                  <th className="py-3 px-3 text-center border-r border-slate-200">Sensor Anti-Cheat</th>
+                  <th className="py-3 px-3 text-center border-r border-slate-200">Status</th>
+                  <th className="py-3 px-4 text-center border-r border-slate-200">Nilai Akhir</th>
                   <th className="py-3 px-4 text-center">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-zinc-100">
+              <tbody>
                 {filteredStudents.map((st, idx) => {
                   const attemptsList = Array.isArray(st.attempts) && st.attempts.length > 0
                     ? st.attempts
@@ -830,6 +830,11 @@ export default function StudentResults() {
                         },
                       ];
 
+                  const hasMultipleAttempts = attemptsList.length > 1;
+                  const studentBgClass = hasMultipleAttempts
+                    ? 'bg-amber-50/25'
+                    : (idx % 2 === 1 ? 'bg-slate-50/60' : 'bg-white');
+
                   return attemptsList.map((attRow, aIdx) => {
                     const isFirstRow = aIdx === 0;
                     const isLastRow = aIdx === attemptsList.length - 1;
@@ -841,43 +846,59 @@ export default function StudentResults() {
                       rowStatus !== 'REMEDIAL_WAITING'
                     );
 
+                    // Garis pemisah horizontal tegas antar siswa (border-b-2 border-slate-300),
+                    // sedangkan antar pengerjaan milik siswa yang sama memakai garis putus-putus amber.
+                    const detailBottomBorder = isLastRow
+                      ? 'border-b-2 border-slate-300'
+                      : 'border-b border-dashed border-amber-300';
+                    const mergedCellBorder = 'border-b-2 border-slate-300 border-r border-slate-200';
+
                     return (
                       <tr
                         key={`${st.student_id || idx}-att-${attNum}`}
-                        className={`hover:bg-zinc-50/80 transition ${
-                          aIdx > 0 ? 'bg-amber-50/15' : ''
-                        } ${!isLastRow ? 'border-b border-dashed border-zinc-200' : ''}`}
+                        className={`${studentBgClass} hover:bg-emerald-50/30 transition`}
                       >
                         {isFirstRow && (
                           <>
                             <td
                               rowSpan={attemptsList.length}
-                              className="py-3 px-3 text-center font-mono text-zinc-400 align-top border-r border-zinc-100/80"
+                              className={`py-3 px-3 text-center font-mono font-semibold text-slate-500 align-middle ${mergedCellBorder}`}
                             >
                               {idx + 1}
                             </td>
                             <td
                               rowSpan={attemptsList.length}
-                              className="py-3 px-3 font-mono text-zinc-600 align-top"
+                              className={`py-3 px-3 font-mono text-slate-600 align-middle whitespace-nowrap ${mergedCellBorder}`}
                             >
                               {st.nisn || '-'}
                             </td>
                             <td
                               rowSpan={attemptsList.length}
-                              className="py-3 px-4 align-top"
+                              className={`py-3 px-4 align-middle ${mergedCellBorder}`}
                             >
                               <div className="flex items-center gap-2.5">
-                                <div className="w-7 h-7 rounded-full bg-zinc-100 border border-zinc-200 text-zinc-700 flex items-center justify-center font-bold text-[11px] shrink-0">
+                                <div className={`w-7 h-7 rounded-full border flex items-center justify-center font-bold text-[11px] shrink-0 ${
+                                  hasMultipleAttempts
+                                    ? 'bg-amber-100 border-amber-300 text-amber-800'
+                                    : 'bg-slate-100 border-slate-200 text-slate-700'
+                                }`}>
                                   {st.student_name ? st.student_name.charAt(0).toUpperCase() : 'S'}
                                 </div>
-                                <div className="font-semibold text-zinc-900">
-                                  {st.student_name}
+                                <div>
+                                  <div className="font-semibold text-slate-900">
+                                    {st.student_name}
+                                  </div>
+                                  {hasMultipleAttempts && (
+                                    <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded bg-amber-100/90 border border-amber-300 text-[9px] font-bold text-amber-800 uppercase tracking-wide">
+                                      {attemptsList.length}x Pengerjaan (Gabung Baris)
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             </td>
                             <td
                               rowSpan={attemptsList.length}
-                              className="py-3 px-3 text-zinc-600 font-medium align-top border-r border-zinc-100/80"
+                              className={`py-3 px-3 text-center text-slate-700 font-semibold align-middle whitespace-nowrap ${mergedCellBorder}`}
                             >
                               {st.classroom_name || '-'}
                             </td>
@@ -885,12 +906,12 @@ export default function StudentResults() {
                         )}
 
                         {/* Kolom Pengerjaan Ke- */}
-                        <td className="py-3 px-3 text-center">
+                        <td className={`py-3 px-3 text-center border-r border-slate-200 ${detailBottomBorder}`}>
                           <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold font-mono border ${
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-[10px] font-bold font-mono border whitespace-nowrap ${
                               attNum >= 2
-                                ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                : 'bg-zinc-100 text-zinc-700 border-zinc-200'
+                                ? 'bg-amber-100 text-amber-900 border-amber-300 shadow-2xs'
+                                : 'bg-slate-100 text-slate-700 border-slate-300'
                             }`}
                           >
                             Pengerjaan {attNum}
@@ -898,54 +919,54 @@ export default function StudentResults() {
                         </td>
 
                         {/* Waktu Selesai */}
-                        <td className="py-3 px-3 text-center">
+                        <td className={`py-3 px-3 text-center border-r border-slate-200 ${detailBottomBorder}`}>
                           {attRow.finished_at ? (
                             <div className="flex flex-col items-center leading-tight">
-                              <span className="font-mono text-zinc-800 text-[11px] font-semibold whitespace-nowrap">
+                              <span className="font-mono text-slate-800 text-[11px] font-semibold whitespace-nowrap">
                                 {attRow.finished_date && attRow.finished_date !== '-'
                                   ? attRow.finished_date
                                   : new Date(attRow.finished_at).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}
                               </span>
-                              <span className="font-mono text-zinc-500 text-[10px] whitespace-nowrap">
+                              <span className="font-mono text-slate-500 text-[10px] whitespace-nowrap">
                                 {attRow.finished_time && attRow.finished_time !== '-'
                                   ? `${attRow.finished_time} WIB`
                                   : `${new Date(attRow.finished_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB`}
                               </span>
                             </div>
                           ) : (
-                            <span className="text-zinc-400 font-mono text-xs">-</span>
+                            <span className="text-slate-400 font-mono text-xs">-</span>
                           )}
                         </td>
 
                         {/* Durasi */}
-                        <td className="py-3 px-3 text-zinc-500 font-mono text-[11px]">
+                        <td className={`py-3 px-3 text-center text-slate-600 font-mono text-[11px] whitespace-nowrap border-r border-slate-200 ${detailBottomBorder}`}>
                           {formatDuration(attRow.started_at, attRow.finished_at)}
                         </td>
 
                         {/* Jawaban Benar */}
-                        <td className="py-3 px-3 text-center">
+                        <td className={`py-3 px-3 text-center whitespace-nowrap border-r border-slate-200 ${detailBottomBorder}`}>
                           {rowStatus === 'SUBMITTED' ? (
-                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-zinc-700">
+                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-700">
                               <span className="text-emerald-600 font-bold">{attRow.correct_count ?? 0}</span>
-                              <span className="text-zinc-400">/</span>
+                              <span className="text-slate-400">/</span>
                               <span>{attRow.total_questions ?? sessionResults.total_questions ?? 0}</span>
                             </span>
                           ) : (
-                            <span className="text-zinc-400 font-mono">-</span>
+                            <span className="text-slate-400 font-mono">-</span>
                           )}
                         </td>
 
                         {/* Sensor Anti-Cheat */}
-                        <td className="py-3 px-3 text-center">
+                        <td className={`py-3 px-3 text-center border-r border-slate-200 ${detailBottomBorder}`}>
                           {rowStatus === 'NOT_STARTED' || rowStatus === 'REMEDIAL_WAITING' ? (
-                            <span className="text-zinc-400 font-mono">-</span>
+                            <span className="text-slate-400 font-mono">-</span>
                           ) : attRow.violation_count > 0 ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-600 border border-rose-200">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-600 border border-rose-200 whitespace-nowrap">
                               <ShieldAlert className="w-3 h-3" />
                               <span>{attRow.violation_count} Pelanggaran</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-600 border border-emerald-200">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-600 border border-emerald-200 whitespace-nowrap">
                               <ShieldCheck className="w-3 h-3" />
                               <span>0 Bersih</span>
                             </span>
@@ -953,29 +974,29 @@ export default function StudentResults() {
                         </td>
 
                         {/* Status */}
-                        <td className="py-3 px-3 text-center">
+                        <td className={`py-3 px-3 text-center border-r border-slate-200 ${detailBottomBorder}`}>
                           {rowStatus === 'REMEDIAL_WAITING' ? (
                             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300 shadow-2xs whitespace-nowrap">
                               <Clock className="w-3 h-3 text-amber-600" />
                               <span>Menunggu Siswa</span>
                             </span>
                           ) : rowStatus === 'SUBMITTED' ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
                               <CheckCircle className="w-3 h-3 text-emerald-500" />
                               <span>Selesai</span>
                             </span>
                           ) : rowStatus === 'LOCKED_VIOLATION' ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200 whitespace-nowrap">
                               <AlertTriangle className="w-3 h-3 text-rose-500" />
                               <span>Terkunci</span>
                             </span>
                           ) : rowStatus === 'NOT_STARTED' ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-zinc-100 text-zinc-600 border border-zinc-200">
-                              <Clock className="w-3 h-3 text-zinc-400" />
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                              <Clock className="w-3 h-3 text-slate-400" />
                               <span>Belum Masuk</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 whitespace-nowrap">
                               <Clock className="w-3 h-3 text-blue-500" />
                               <span>Mengerjakan</span>
                             </span>
@@ -983,35 +1004,35 @@ export default function StudentResults() {
                         </td>
 
                         {/* Nilai Akhir */}
-                        <td className="py-3 px-4 text-center">
+                        <td className={`py-3 px-4 text-center border-r border-slate-200 ${detailBottomBorder}`}>
                           {attRow.has_ungraded_essay ? (
                             <div className="flex flex-col items-center gap-1">
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-300 font-semibold text-xs shadow-2xs">
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-300 font-semibold text-xs shadow-2xs whitespace-nowrap">
                                 <Clock className="w-3.5 h-3.5 text-amber-600" />
                                 <span>Belum Dinilai</span>
                               </span>
-                              <span className="text-[10px] text-zinc-400 font-medium">
+                              <span className="text-[10px] text-slate-400 font-medium whitespace-nowrap">
                                 {attRow.essay_graded_count !== undefined ? `${attRow.essay_graded_count}/${attRow.total_essay_questions || 0} Esai Dinilai` : 'Menunggu Koreksi'}
                               </span>
                             </div>
                           ) : attRow.total_score !== null && attRow.total_score !== undefined && rowStatus === 'SUBMITTED' ? (
-                            <div className="inline-flex items-baseline gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 text-white font-mono font-bold text-xs shadow-2xs">
+                            <div className="inline-flex items-baseline gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 text-white font-mono font-bold text-xs shadow-2xs whitespace-nowrap">
                               <span className="text-sm font-black text-emerald-400">{attRow.total_score}</span>
                               <span className="text-[10px] text-zinc-400">/ 100</span>
                             </div>
                           ) : (
-                            <span className="text-zinc-400 font-mono">-</span>
+                            <span className="text-slate-400 font-mono">-</span>
                           )}
                         </td>
 
                         {/* Aksi */}
-                        <td className="py-3 px-4 text-center">
+                        <td className={`py-3 px-4 text-center ${detailBottomBorder}`}>
                           <div className="flex items-center justify-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => handleOpenBreakdownModal(st, attRow)}
                               disabled={!canInspectRow}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-emerald-50 border border-zinc-200 hover:border-emerald-300 text-zinc-700 hover:text-emerald-700 font-semibold text-xs transition shadow-2xs active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 text-slate-700 hover:text-emerald-700 font-semibold text-xs transition shadow-2xs active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                               title={
                                 canInspectRow
                                   ? `Lihat Rincian Lembar Jawaban Pengerjaan ${attNum}`

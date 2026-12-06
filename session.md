@@ -240,6 +240,7 @@
 - [x] Eksekusi **Tahap 5.92 — Optimasi Multi-Thread & Bulk Update Sinkronisasi Akun (Eliminasi Axios Timeout 15000ms, Sinkronisasi Berbasis Filter Kelas, Dukungan CLI `--dry-run` & Live Progress Bar)**.
 - [x] Eksekusi **Tahap 5.93 — Dukungan Bobot Poin Desimal Koma/Titik (`DecimalField`), Rumus Hitung Poin Dinamis Total 100 (Bagi Rata, Skalakan Proporsional, & Auto-Rebalance saat `+ Import`), Konfirmasi Opsi B Simpan Paket, serta Template Excel Kompatibel 10 Kolom**.
 - [x] Eksekusi **Tahap 5.94 — Pembaruan Menu Rekap Nilai Siswa (Multi-Baris Riwayat Pengerjaan 1, 2, dst., Pencatatan Nilai Murni Tiap Pengerjaan Tanpa `max()`, Tombol Massal `Buka Semua Remidi` per Filter Kelas & Sesi Khusus Siswa Selesai, Status `Menunggu Siswa` & `Batal Remidi`, KPI Nilai Terbaru, serta Ekspor Excel Multi-Sheet Dinamis + Catatan Peserta Remidi)**.
+- [x] Eksekusi **Tahap 5.95 — Penegasan Visual Tabel Grid Rekap Nilai Siswa (Garis Sel Vertikal & Horizontal Tegas Antar Siswa, Pemisah Putus-Putus Internal Multi-Pengerjaan, Highlight Baris Gabungan `rowSpan` + Badge Jumlah Pengerjaan, dan Anti-Wrap Badge)**.
 - [x] Seluruh sistem E-Ujian Anti-Cheat & E-Jurnal Asesmen Sekolah SIAP PRODUKSI MURNI DENGAN DATA NYATA!
 
 
@@ -313,6 +314,7 @@
 - [x] Eksekusi **Tahap 5.92 — Optimasi Multi-Thread & Bulk Update Sinkronisasi Akun (Eliminasi Axios Timeout 15000ms, Sinkronisasi Berbasis Filter Kelas, Dukungan CLI `--dry-run` & Live Progress Bar)**.
 - [x] Eksekusi **Tahap 5.93 — Dukungan Bobot Poin Desimal Koma/Titik (`DecimalField`), Rumus Hitung Poin Dinamis Total 100 (Bagi Rata, Skalakan Proporsional, & Auto-Rebalance saat `+ Import`), Konfirmasi Opsi B Simpan Paket, serta Template Excel Kompatibel 10 Kolom**.
 - [x] Eksekusi **Tahap 5.94 — Pembaruan Menu Rekap Nilai Siswa (Multi-Baris Riwayat Pengerjaan 1, 2, dst., Pencatatan Nilai Murni Tiap Pengerjaan Tanpa `max()`, Tombol Massal `Buka Semua Remidi` per Filter Kelas & Sesi Khusus Siswa Selesai, Status `Menunggu Siswa` & `Batal Remidi`, KPI Nilai Terbaru, serta Ekspor Excel Multi-Sheet Dinamis + Catatan Peserta Remidi)**.
+- [x] Eksekusi **Tahap 5.95 — Penegasan Visual Tabel Grid Rekap Nilai Siswa (Garis Sel Vertikal & Horizontal Tegas Antar Siswa, Pemisah Putus-Putus Internal Multi-Pengerjaan, Highlight Baris Gabungan `rowSpan` + Badge Jumlah Pengerjaan, dan Anti-Wrap Badge)**.
 - [x] Seluruh sistem E-Ujian Anti-Cheat & E-Jurnal Asesmen Sekolah SIAP PRODUKSI MURNI DENGAN DATA NYATA!
 
 
