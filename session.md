@@ -241,6 +241,7 @@
 - [x] Eksekusi **Tahap 5.93 — Dukungan Bobot Poin Desimal Koma/Titik (`DecimalField`), Rumus Hitung Poin Dinamis Total 100 (Bagi Rata, Skalakan Proporsional, & Auto-Rebalance saat `+ Import`), Konfirmasi Opsi B Simpan Paket, serta Template Excel Kompatibel 10 Kolom**.
 - [x] Eksekusi **Tahap 5.94 — Pembaruan Menu Rekap Nilai Siswa (Multi-Baris Riwayat Pengerjaan 1, 2, dst., Pencatatan Nilai Murni Tiap Pengerjaan Tanpa `max()`, Tombol Massal `Buka Semua Remidi` per Filter Kelas & Sesi Khusus Siswa Selesai, Status `Menunggu Siswa` & `Batal Remidi`, KPI Nilai Terbaru, serta Ekspor Excel Multi-Sheet Dinamis + Catatan Peserta Remidi)**.
 - [x] Eksekusi **Tahap 5.95 — Penegasan Visual Tabel Grid Rekap Nilai Siswa (Garis Sel Vertikal & Horizontal Tegas Antar Siswa, Pemisah Putus-Putus Internal Multi-Pengerjaan, Highlight Baris Gabungan `rowSpan` + Badge Jumlah Pengerjaan, dan Anti-Wrap Badge)**.
+- [x] Eksekusi **Tahap 5.96 — Penguatan Maksimal Garis Tabel Rekap Nilai (Side-Specific Color `border-b-slate-400` / `border-b-amber-400` / `border-r-slate-300`, Garis Batas Kolom Gabungan `border-r-2`, Aksentuasi Strip Kiri `border-l-4 border-l-amber-500`, & Badge 1-Baris `2x Pengerjaan`)**.
 - [x] Seluruh sistem E-Ujian Anti-Cheat & E-Jurnal Asesmen Sekolah SIAP PRODUKSI MURNI DENGAN DATA NYATA!
 
 
@@ -315,6 +316,7 @@
 - [x] Eksekusi **Tahap 5.93 — Dukungan Bobot Poin Desimal Koma/Titik (`DecimalField`), Rumus Hitung Poin Dinamis Total 100 (Bagi Rata, Skalakan Proporsional, & Auto-Rebalance saat `+ Import`), Konfirmasi Opsi B Simpan Paket, serta Template Excel Kompatibel 10 Kolom**.
 - [x] Eksekusi **Tahap 5.94 — Pembaruan Menu Rekap Nilai Siswa (Multi-Baris Riwayat Pengerjaan 1, 2, dst., Pencatatan Nilai Murni Tiap Pengerjaan Tanpa `max()`, Tombol Massal `Buka Semua Remidi` per Filter Kelas & Sesi Khusus Siswa Selesai, Status `Menunggu Siswa` & `Batal Remidi`, KPI Nilai Terbaru, serta Ekspor Excel Multi-Sheet Dinamis + Catatan Peserta Remidi)**.
 - [x] Eksekusi **Tahap 5.95 — Penegasan Visual Tabel Grid Rekap Nilai Siswa (Garis Sel Vertikal & Horizontal Tegas Antar Siswa, Pemisah Putus-Putus Internal Multi-Pengerjaan, Highlight Baris Gabungan `rowSpan` + Badge Jumlah Pengerjaan, dan Anti-Wrap Badge)**.
+- [x] Eksekusi **Tahap 5.96 — Penguatan Maksimal Garis Tabel Rekap Nilai (Side-Specific Color `border-b-slate-400` / `border-b-amber-400` / `border-r-slate-300`, Garis Batas Kolom Gabungan `border-r-2`, Aksentuasi Strip Kiri `border-l-4 border-l-amber-500`, & Badge 1-Baris `2x Pengerjaan`)**.
 - [x] Seluruh sistem E-Ujian Anti-Cheat & E-Jurnal Asesmen Sekolah SIAP PRODUKSI MURNI DENGAN DATA NYATA!
 
 
